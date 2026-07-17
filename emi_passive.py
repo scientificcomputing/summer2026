@@ -306,8 +306,8 @@ def solve_emi_system(
 
 
     # 20: Solving the system
-    ui_sol = dolfinx.fem.Function(Vi, name="ui")
-    ue_sol = dolfinx.fem.Function(Ve, name="ue")
+    ui_sol = dolfinx.fem.Function(Vi, name="u")
+    ue_sol = dolfinx.fem.Function(Ve, name="u")
     entity_maps = [interior_to_parent, exterior_to_parent]
     petsc_options = {
         "ksp_type": "cg",
@@ -391,9 +391,46 @@ def compute_l2_error(
 
     return L2_ui, L2_ue
 
+def plot_convergence(h_values, errors_ui, errors_ue, filename="error_convergence.png"):
+    """
+    Plots the L2 errors against the grid length (h) on a log-log scale.
+    Includes an O(h^2) reference line since linear elements show 2nd order convergence in L2.
+    """
+    # Only execute plotting on the master MPI process
+    if MPI.COMM_WORLD.rank != 0:
+        return
+
+    import matplotlib.pyplot as plt
+
+    plt.figure(figsize=(8, 6))
+    
+    # Plot calculated errors
+    plt.loglog(h_values, errors_ui, 'o-', linewidth=2, label=r'$L^2$ Error (Intracellular $u_i$)')
+    plt.loglog(h_values, errors_ue, 's-', linewidth=2, label=r'$L^2$ Error (Extracellular $u_e$)')
+
+    # Add an ideal O(h^2) reference slope starting from the first extracellular error point
+    ref_slope = [errors_ue[0] * (h / h_values[0])**2 for h in h_values]
+    plt.loglog(h_values, ref_slope, '--', color='gray', label=r'Expected $O(h^2)$ Convergence')
+
+    # Formatting the plot
+    plt.xlabel(r'Grid Length ($h = 1/M$)', fontsize=12)
+    plt.ylabel(r'$L^2$ Error Norm', fontsize=12)
+    plt.title('EMI Problem: Error Convergence Analysis', fontsize=14)
+    plt.grid(True, which="both", linestyle="--", alpha=0.7)
+    plt.legend(fontsize=11)
+    
+    # Save image directly to your shared folder
+    plt.savefig(filename, dpi=300, bbox_inches='tight')
+    print(f"\n[Success] Convergence plot saved to workspace as: {filename}")
+
+
 if __name__ == "__main__":
     # --- CONTROL PANEL ---
-    M = 400
+    M_values = [32, 64, 128, 256, 512]
+    h_values = []
+    errors_ui = []
+    errors_ue = []
+
     x_L = 0.25
     x_U = 0.75
     y_L = 0.25
@@ -417,43 +454,54 @@ if __name__ == "__main__":
 
 
 
+    for M in M_values:
+        PETSc.Sys.Print(f"\n==========================================")
+        PETSc.Sys.Print(f"Running EMI system for M = {M} (h = {1.0/M:.4f})")
+        PETSc.Sys.Print(f"==========================================")
 
-    # --- PIPELINE ---
-    # 1. Build geometry
-    (omega, omega_i, omega_e, ct, ft, interior_to_parent, exterior_to_parent, e_vertex_to_parent
-    ) = create_geometry(M, x_L, x_U, y_L, y_U, interior_marker, exterior_marker, interface_marker, boundary_marker)
+        # --- PIPELINE ---
+        # 1. Build geometry
+        (omega, omega_i, omega_e, ct, ft, interior_to_parent, exterior_to_parent, e_vertex_to_parent
+        ) = create_geometry(M, x_L, x_U, y_L, y_U, interior_marker, exterior_marker, interface_marker, boundary_marker)
 
-    # 2. Set up function spaces and measures
-    (Vi, Ve, ui, ue, vi, ve, tr_ui, tr_ue, tr_vi, tr_ve, dxI, dxE, dGamma, i_res, e_res
-    ) = setup_spaces_and_measures(
-    omega, omega_i, omega_e, ct, ft, interior_marker, exterior_marker, interface_marker, fem_element)
-   
-    # 3. Find the source terms, given an exact solution
-    (f, f_e, f_i, ue_exact, ui_exact
-    ) = setup_mms_sources(
-    omega, omega_i, omega_e, x_L, x_U, y_L, y_U, val_sigma_i, val_sigma_e, val_Cm, val_dt, e_res)
+        # 2. Set up function spaces and measures
+        (Vi, Ve, ui, ue, vi, ve, tr_ui, tr_ue, tr_vi, tr_ve, dxI, dxE, dGamma, i_res, e_res
+        ) = setup_spaces_and_measures(
+        omega, omega_i, omega_e, ct, ft, interior_marker, exterior_marker, interface_marker, fem_element)
     
-    # 4. 
-    (a, L, bc
-    ) = create_variational_form_and_bcs(
-    omega, omega_i, omega_e, ft, Ve, ui, ue, vi, ve, tr_ui, tr_ue, tr_vi, tr_ve, dxI, dxE, dGamma,
-    f, f_e, f_i, e_vertex_to_parent, exterior_to_parent, boundary_marker, val_sigma_i, val_sigma_e, val_Cm, val_dt)
-    
-    # 5. Solving the system
-    (ui_sol, ue_sol
-    ) = solve_emi_system(
-    a, L, bc, Vi, Ve, omega, omega_i, omega_e, 
-    val_sigma_e, val_sigma_i, val_Cm, val_dt, 
-    ui, ue, vi, ve, dxI, dxE, 
-    interior_to_parent, exterior_to_parent) # <-- Added maps here
+        # 3. Find the source terms, given an exact solution
+        (f, f_e, f_i, ue_exact, ui_exact
+        ) = setup_mms_sources(
+        omega, omega_i, omega_e, x_L, x_U, y_L, y_U, val_sigma_i, val_sigma_e, val_Cm, val_dt, e_res)
+        
+        # 4. 
+        (a, L, bc
+        ) = create_variational_form_and_bcs(
+        omega, omega_i, omega_e, ft, Ve, ui, ue, vi, ve, tr_ui, tr_ue, tr_vi, tr_ve, dxI, dxE, dGamma,
+        f, f_e, f_i, e_vertex_to_parent, exterior_to_parent, boundary_marker, val_sigma_i, val_sigma_e, val_Cm, val_dt)
+        
+        # 5. Solving the system
+        (ui_sol, ue_sol
+        ) = solve_emi_system(
+        a, L, bc, Vi, Ve, omega, omega_i, omega_e, 
+        val_sigma_e, val_sigma_i, val_Cm, val_dt, 
+        ui, ue, vi, ve, dxI, dxE, 
+        interior_to_parent, exterior_to_parent) # <-- Added maps here
 
-    # 6. Saving results
-    save_results(ui_sol, ue_sol, omega_i, omega_e)
+        # 6. Saving results (Only runs on the finest M to avoid unnecessary file writes)
+        if M == M_values[-1]:
+            save_results(ui_sol, ue_sol, omega_i, omega_e)
 
-    # 7. Computing L2 error using the new function
-    entity_maps = [interior_to_parent, exterior_to_parent]
-    L2_ui, L2_ue = compute_l2_error(ui_sol, ue_sol, ui_exact, ue_exact, dxI, dxE, entity_maps)
-    PETSc.Sys.Print(f"L2(ui): {L2_ui:.2e}\nL2(ue): {L2_ue:.2e}")
-    
+        # 7. Computing L2 error using the new function
+        entity_maps = [interior_to_parent, exterior_to_parent]
+        L2_ui, L2_ue = compute_l2_error(ui_sol, ue_sol, ui_exact, ue_exact, dxI, dxE, entity_maps)
+        PETSc.Sys.Print(f"L2(ui): {L2_ui:.2e}\nL2(ue): {L2_ue:.2e}")
+        
+        # Keep track of error data for plotting
+        h_values.append(1.0 / M)
+        errors_ui.append(L2_ui)
+        errors_ue.append(L2_ue)
+    # 8. Plot and save the result
+    plot_convergence(h_values, errors_ui, errors_ue)
 
     
