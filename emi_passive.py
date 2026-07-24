@@ -192,6 +192,13 @@ def setup_mms_sources(
     # Returns the source terms and the exact solutions for error evaluation
     return (f, f_e, f_i, ue_exact, ui_exact)
 
+def setup_realistic_souces(omega: dolfinx.mesh.Mesh, omega_i: dolfinx.mesh.Mesh, omega_e: dolfinx.mesh.Mesh) -> tuple:
+    f = dolfinx.fem.Constant(omega, 0.0)
+    f_e = dolfinx.fem.Constant(omega_e, 0.0)
+    f_i = dolfinx.fem.Constant(omega_i, 0.0)
+
+    return (f, f_e, f_i)
+
 def create_variational_form_and_bcs(
     omega: dolfinx.mesh.Mesh,
     omega_i: dolfinx.mesh.Mesh,
@@ -256,7 +263,7 @@ def create_variational_form_and_bcs(
     
     # --- 5. Interpolate the exact solution into the appropriate function space ---
     u_bc = dolfinx.fem.Function(Ve)
-    u_bc.interpolate(lambda x: np.sin(np.pi * (x[0] + x[1])))
+    u_bc.interpolate(lambda x: x[0])
     bc = dolfinx.fem.dirichletbc(u_bc, bc_dofs)
     
     # Returns the equations (a, L) and the boundary condition object (bc)
@@ -288,34 +295,31 @@ def solve_emi_system(
     Assembles and solves the linear system using PETSc, 
     and returns the computed potential fields for the interior and exterior domains.
     """
+    
+    # --- 1. Define physical constants as FEniCSx Constants ---
     sigma_i = dolfinx.fem.Constant(omega_i, val_sigma_i)
     sigma_e = dolfinx.fem.Constant(omega_e, val_sigma_e)
     Cm = dolfinx.fem.Constant(omega, val_Cm)
     dt = dolfinx.fem.Constant(omega, val_dt)
     T = Cm / dt
-    # --- 1. Create the joint FunctionSpace or setup the system ---
-    # (Depending on how your Del 19-21 looks, you might define the block system here)
     
-    # --- 2. Configure PETSc options ---
-    # Here you paste the petsc_options dictionary and the solver setup
-
-    # 19: Preconditioning of the system
+    # --- 2. Preconditioner matrix P ---
     P = sigma_e * inner(grad(ue), grad(ve)) * dxE
     P += sigma_i * inner(grad(ui), grad(vi)) * dxI
     P += inner(ui, vi) * dxI
 
-
-    # 20: Solving the system
     ui_sol = dolfinx.fem.Function(Vi, name="u")
     ue_sol = dolfinx.fem.Function(Ve, name="u")
     entity_maps = [interior_to_parent, exterior_to_parent]
+    
+    # --- 3. Set petsc options ---
     petsc_options = {
         "ksp_type": "cg",
         "pc_type": "lu",
         "pc_factor_mat_solver_type": "mumps",
         "ksp_rtol": 1e-12,
         "ksp_atol": 1e-12,
-        "ksp_monitor": None,
+        #"ksp_monitor": None,
         "ksp_norm_type": "preconditioned",
         "ksp_error_if_not_converged": True,
     }
@@ -329,10 +333,10 @@ def solve_emi_system(
         petsc_options_prefix="primal_single_",
         entity_maps=entity_maps,
     )
+    
+    # --- 4. Solving the system ---
     problem.solve()
 
-
-    # 21: We check the numbers of iterations and the "reason" for convergence 
     num_iterations = problem.solver.getIterationNumber()
     converged_reason = problem.solver.getConvergedReason()
     PETSc.Sys.Print(f"Solver converged in: {num_iterations} with reason {converged_reason}")    
@@ -426,7 +430,7 @@ def plot_convergence(h_values, errors_ui, errors_ue, filename="error_convergence
 
 if __name__ == "__main__":
     # --- CONTROL PANEL ---
-    M_values = [32, 64, 128, 256, 512]
+    M_values = [32, 64, 128, 256]
     h_values = []
     errors_ui = []
     errors_ue = []
@@ -470,10 +474,16 @@ if __name__ == "__main__":
         omega, omega_i, omega_e, ct, ft, interior_marker, exterior_marker, interface_marker, fem_element)
     
         # 3. Find the source terms, given an exact solution
+        """
         (f, f_e, f_i, ue_exact, ui_exact
         ) = setup_mms_sources(
         omega, omega_i, omega_e, x_L, x_U, y_L, y_U, val_sigma_i, val_sigma_e, val_Cm, val_dt, e_res)
-        
+        """
+
+        # 3. Define source terms. Alternative to setup_mms_sources
+        (f, f_e, f_i) = setup_realistic_souces(omega, omega_i, omega_e)
+
+
         # 4. 
         (a, L, bc
         ) = create_variational_form_and_bcs(
@@ -492,15 +502,18 @@ if __name__ == "__main__":
         if M == M_values[-1]:
             save_results(ui_sol, ue_sol, omega_i, omega_e)
 
+        """
         # 7. Computing L2 error using the new function
         entity_maps = [interior_to_parent, exterior_to_parent]
         L2_ui, L2_ue = compute_l2_error(ui_sol, ue_sol, ui_exact, ue_exact, dxI, dxE, entity_maps)
         PETSc.Sys.Print(f"L2(ui): {L2_ui:.2e}\nL2(ue): {L2_ue:.2e}")
-        
+
         # Keep track of error data for plotting
         h_values.append(1.0 / M)
         errors_ui.append(L2_ui)
         errors_ue.append(L2_ue)
+
+        """
     # 8. Plot and save the result
     plot_convergence(h_values, errors_ui, errors_ue)
 
