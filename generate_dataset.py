@@ -99,7 +99,7 @@ def mesh_to_pixels(ui_sol, ue_sol, omega_i, omega_e, boundaries: tuple, grid_res
     return phi, u_grid
 
 
-def build_fno_dataset(num_samples: int, grid_res: int, mesh_density: int):
+def solve_single_sample(grid_res: int, mesh_density: int):
     """
     Executes the automated execution pipeline loop to harvest data pairs.
     """
@@ -116,79 +116,127 @@ def build_fno_dataset(num_samples: int, grid_res: int, mesh_density: int):
     dt = 1.0e-2
     fem_element = ("Lagrange", 1)
     
-    # Storage arrays for FNO training datasets
-    input_data = np.zeros((num_samples, grid_res, grid_res, 1), dtype=np.float32)
-    target_data = np.zeros((num_samples, grid_res, grid_res, 1), dtype=np.float32)
+    # Step 1: Generate a random cell shape
+    bounds = geometry_randomizer(min_size=0.15, max_size=0.55)
+    x_L, x_U, y_L, y_U = bounds
     
-    print(f"Starting pipeline generation for {num_samples} samples...")
+    # Step 2: Build geometry mesh and extract submeshes via emi_passive
+    (
+        omega, omega_i, omega_e, ct, ft, 
+        interior_to_parent, exterior_to_parent, e_vertex_to_parent
+    ) = create_geometry(
+        mesh_density, x_L, x_U, y_L, y_U, 
+        int_marker, ext_marker, inter_marker, bnd_marker, comm=MPI.COMM_SELF
+    )
     
-    count = 0
-    for _ in range(num_samples):
-        try:
-            # Step 1: Generate a random cell shape
-            bounds = geometry_randomizer(min_size=0.15, max_size=0.55)
-            x_L, x_U, y_L, y_U = bounds
-            
-            # Step 2: Build geometry mesh and extract submeshes via emi_passive
-            (
-                omega, omega_i, omega_e, ct, ft, 
-                interior_to_parent, exterior_to_parent, e_vertex_to_parent
-            ) = create_geometry(
-                mesh_density, x_L, x_U, y_L, y_U, 
-                int_marker, ext_marker, inter_marker, bnd_marker
-            )
-            
-            # Step 3: Set up function spaces and measures
-            (
-                Vi, Ve, ui, ue, vi, ve, 
-                tr_ui, tr_ue, tr_vi, tr_ve, 
-                dxI, dxE, dGamma, i_res, e_res
-            ) = setup_spaces_and_measures(
-                omega, omega_i, omega_e, ct, ft, 
-                int_marker, ext_marker, inter_marker, fem_element
-            )
+    # Step 3: Set up function spaces and measures
+    (
+        Vi, Ve, ui, ue, vi, ve, 
+        tr_ui, tr_ue, tr_vi, tr_ve, 
+        dxI, dxE, dGamma, i_res, e_res
+    ) = setup_spaces_and_measures(
+        omega, omega_i, omega_e, ct, ft, 
+        int_marker, ext_marker, inter_marker, fem_element
+    )
 
-            # Step 4: Setup sources
-            f, f_e, f_i = setup_realistic_souces(omega, omega_i, omega_e)
-            
-            # Step 4: Create a, L and BCs
-            a, L, bc = create_variational_form_and_bcs(
-                omega, omega_i, omega_e, ft, Ve, ui, ue, vi, ve, 
-                tr_ui, tr_ue, tr_vi, tr_ve, dxI, dxE, dGamma,
-                f, f_e, f_i, e_vertex_to_parent, exterior_to_parent, 
-                bnd_marker, sigma_i, sigma_e, Cm, dt
-            )
-            
-            # Step 5: Solve the system
-            ui_sol, ue_sol = solve_emi_system(
-                a, L, bc, Vi, Ve, omega, omega_i, omega_e, 
-                sigma_e, sigma_i, Cm, dt,
-                ui, ue, vi, ve, dxI, dxE, 
-                interior_to_parent, exterior_to_parent
-            )
-            
-            # Step 6: Sample continuous mesh results onto uniform pixel arrays
-            phi, u_grid = mesh_to_pixels(ui_sol, ue_sol, omega_i, omega_e, bounds, grid_res)
-            
-            # Step 7: Populate dataset
-            input_data[count, :, :, 0] = phi
-            target_data[count, :, :, 0] = u_grid
-            
+    # Step 4: Setup sources
+    f, f_e, f_i = setup_realistic_souces(omega, omega_i, omega_e)
+    
+    # Step 5: Create a, L and BCs
+    a, L, bc = create_variational_form_and_bcs(
+        omega, omega_i, omega_e, ft, Ve, ui, ue, vi, ve, 
+        tr_ui, tr_ue, tr_vi, tr_ve, dxI, dxE, dGamma,
+        f, f_e, f_i, e_vertex_to_parent, exterior_to_parent, 
+        bnd_marker, sigma_i, sigma_e, Cm, dt
+    )
+    
+    # Step 6: Solve the system
+    ui_sol, ue_sol = solve_emi_system(
+        a, L, bc, Vi, Ve, omega, omega_i, omega_e, 
+        sigma_e, sigma_i, Cm, dt,
+        ui, ue, vi, ve, dxI, dxE, 
+        interior_to_parent, exterior_to_parent
+    )
+    
+    # Step 7: Sample continuous mesh results onto uniform pixel arrays
+    phi, u_grid = mesh_to_pixels(ui_sol, ue_sol, omega_i, omega_e, bounds, grid_res)
+    
+    return phi, u_grid
+
+
+    
+
+def build_fno_dataset_parallel(total_samples: int, grid_res: int, mesh_density: int):
+    comm = MPI.COMM_WORLD
+    rank = comm.Get_rank()
+    size = comm.Get_size()
+
+    # Re-seed random number generator per process for distinct goemetries
+    np.random.seed(int(time.time()) + rank * 1000)
+
+    # Divide sample workload across available processes
+    local_num_samples = total_samples // size + (1 if rank < total_samples % size else 0)
+
+    local_inputs = []
+    local_targets = []
+
+    count = 0
+    for _ in range(local_num_samples):
+        try:
+            phi, u_grid = solve_single_sample(grid_res, mesh_density)
+            local_inputs.append(phi)
+            local_targets.append(u_grid)
             count += 1
-            print(f"Successfully rendered sample {count}/{num_samples}")
-            
+            print(f"[Rank {rank}] Generated sample {count}/{local_num_samples}")
         except Exception as e:
-            print(f"Sample skipped due to geometric/solver constraints: {e}")
+            print(f"[Rank {rank}] Sample skipped due to solver/mesh error: {e}")
             continue
 
-    # Step 5: Save dataset to disk
-    output_filename = "digicells_fno_dataset.npz"
-    np.savez_compressed(output_filename, inputs=input_data, targets=target_data)
-    print(f"Saved completed dataset array block to {output_filename}")
+    # Convert to numpy arrays
+    if len(local_inputs) > 0:
+        local_inputs_arr = np.array(local_inputs, dtype=np.float32)[..., np.newaxis]
+        local_targets_arr = np.array(local_targets, dtype=np.float32)[..., np.newaxis]
+    else:
+        # Failsafe for rank that generated 0 samples
+        local_inputs_arr = np.empty((0, grid_res, grid_res, 1), dtype=np.float32)
+        local_targets_arr = np.empty((0, grid_res, grid_res, 1), dtype=np.float32)
+
+    # Gather data from all MPI ranks to Rank 0
+    all_inputs = comm.gather(local_inputs, root=0)
+    all_targets = comm.gather(local_targets, root=0)
+
+    if rank == 0:
+        # Filter out empty arrays before concatenating
+        valid_inputs = []
+        for arr in all_inputs:
+            temp_arr = np.asarray(arr)
+            if temp_arr.size > 0:
+                valid_inputs.append(temp_arr)
+
+        valid_targets = []
+        for arr in all_targets:
+            temp_arr = np.asarray(arr)
+            if temp_arr.size > 0:
+                valid_targets.append(temp_arr)
+        
+        
+        if valid_inputs:
+            final_inputs = np.concatenate(all_inputs, axis=0)
+            final_targets = np.concatenate(all_targets, axis=0)
+    
+            # Save dataset to disk
+            output_filename = "digicells_fno_dataset.npz"
+            np.savez_compressed(output_filename, inputs=final_inputs, targets=final_targets)
+            print(f"Saved completed dataset array block to {output_filename}")
+        else:
+            print("Error: No valid samples were generated across any rank")
 
 
 if __name__ == "__main__":
     start_time = time.perf_counter()
-    build_fno_dataset(num_samples=100, grid_res=64, mesh_density=32)
-    elapsed_time = time.perf_counter() - start_time
-    print(f"Solved sample in {elapsed_time:.3f} seconds")
+    build_fno_dataset_parallel(total_samples=10, grid_res=64, mesh_density=32)
+    
+    comm = MPI.COMM_WORLD
+    if comm.Get_rank() == 0:
+        elapsed_time = time.perf_counter() - start_time
+        print(f"Solved sample in {elapsed_time:.3f} seconds")

@@ -24,7 +24,7 @@ import scifem
 def create_geometry(
     M: int, x_L: float, x_U: float, y_L: float, y_U: float, 
     interior_marker: int, exterior_marker: int, 
-    interface_marker: int, boundary_marker: int
+    interface_marker: int, boundary_marker: int, comm=MPI.COMM_WORLD
 ) -> tuple:
     """
     Creates the physical 2D domain, defines the cell membrane,
@@ -49,7 +49,7 @@ def create_geometry(
 
     # --- 2. Create the main mesh ---
     omega = dolfinx.mesh.create_unit_square(
-        MPI.COMM_WORLD, M, M, ghost_mode=dolfinx.mesh.GhostMode.shared_facet
+        comm, M, M, ghost_mode=dolfinx.mesh.GhostMode.shared_facet
     )
 
     # --- 3. Locate and tag subdomains (Cell Tags)
