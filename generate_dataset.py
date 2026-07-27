@@ -7,13 +7,17 @@ import time
 # Import solver functions directly from emi_passive.py
 from emi_passive import (
     create_geometry,
-    setup_realistic_souces,
+    create_physical_constants,
+    setup_realistic_sources,
     setup_spaces_and_measures,
     create_variational_form_and_bcs,
     solve_emi_system
 )
 
-def geometry_randomizer(min_size: float = 0.2, max_size: float = 0.6) -> tuple:
+def geometry_randomizer(
+    min_size: float = 0.2, 
+    max_size: float = 0.6
+) -> tuple:
     """
     Picks a random rectangular cell geometry ensuring it stays completely 
     inside the global domain [0, 1] x [0, 1].
@@ -32,10 +36,14 @@ def geometry_randomizer(min_size: float = 0.2, max_size: float = 0.6) -> tuple:
     y_L = y_center - (height / 2.0)
     y_U = y_center + (height / 2.0)
     
+    # Returns the boundaries of the rectangle
     return (x_L, x_U, y_L, y_U)
 
-
-def sample_submesh_at_points(mesh, function, points: np.ndarray) -> np.ndarray:
+def sample_submesh_at_points(
+    mesh: dolfinx.mesh.Mesh, 
+    function: dolfinx.fem.Function, 
+    points: np.ndarray
+) -> np.ndarray:
     """
     Helper function to robustly evaluate a FEniCSx function at arbitrary 2D grid points.
     Handles cell collisions on the specific submesh domain.
@@ -61,11 +69,18 @@ def sample_submesh_at_points(mesh, function, points: np.ndarray) -> np.ndarray:
     if len(eval_points) > 0:
         eval_vals = function.eval(np.array(eval_points), np.array(eval_cells))
         vals[point_indices] = eval_vals.flatten()
-        
+    
+    # Returns the evaluated function values mapped to the target point indices
     return vals
 
-
-def mesh_to_pixels(ui_sol, ue_sol, omega_i, omega_e, boundaries: tuple, grid_resolution: int) -> tuple:
+def mesh_to_pixels(
+    ue_sol: dolfinx.fem.Function, 
+    ui_sol: dolfinx.fem.Function, 
+    omega_e: dolfinx.mesh.Mesh, 
+    omega_i: dolfinx.mesh.Mesh, 
+    boundaries: tuple, 
+    grid_resolution: int
+) -> tuple:
     """
     Turns the irregular FEniCSx triangular submesh outputs into a structured pixel grid.
     """
@@ -73,15 +88,21 @@ def mesh_to_pixels(ui_sol, ue_sol, omega_i, omega_e, boundaries: tuple, grid_res
     
     x_lin = np.linspace(0.0, 1.0, grid_resolution)
     y_lin = np.linspace(0.0, 1.0, grid_resolution)
-    
     X, Y = np.meshgrid(x_lin, y_lin, indexing='ij')
+
     flat_points = np.vstack([X.ravel(), Y.ravel()]).T
+    points_3d = np.zeros((len(flat_points), 3))
+    points_3d[:, :2] = flat_points
+
+    # Determine the discrete mask by checking collisions with the interior submesh
+    tree_i = dolfinx.geometry.bb_tree(omega_i, omega_i.topology.dim)
+    cell_candidates_i = dolfinx.geometry.compute_collisions_points(tree_i, points_3d)
+    colliding_cells_i = dolfinx.geometry.compute_colliding_cells(omega_i, cell_candidates_i, points_3d)
     
-    inside_mask = (
-        (flat_points[:, 0] >= x_L) & (flat_points[:, 0] <= x_U) &
-        (flat_points[:, 1] >= y_L) & (flat_points[:, 1] <= y_U)
-    )
-    
+    # Create a boolean mask strictly based on actual mesh topology
+    inside_mask = np.array([len(colliding_cells_i.links(i)) > 0 for i in range(len(points_3d))])
+
+
     phi_flat = np.where(inside_mask, 1.0, 0.0)
     u_flat = np.zeros_like(phi_flat)
     
@@ -96,10 +117,13 @@ def mesh_to_pixels(ui_sol, ue_sol, omega_i, omega_e, boundaries: tuple, grid_res
     phi = phi_flat.reshape((grid_resolution, grid_resolution))
     u_grid = u_flat.reshape((grid_resolution, grid_resolution))
     
+    # Returns the 2D binary geometry mask (phi) and the interpolated voltage potential grid (u_grid)
     return phi, u_grid
 
-
-def solve_single_sample(grid_res: int, mesh_density: int):
+def solve_single_sample(
+    grid_res: int, 
+    mesh_density: int
+) -> tuple:
     """
     Executes the automated execution pipeline loop to harvest data pairs.
     """
@@ -110,10 +134,11 @@ def solve_single_sample(grid_res: int, mesh_density: int):
     bnd_marker = 5
     
     # Constant physical parameters and finite element order
-    sigma_i = 1.0
-    sigma_e = 2.0
-    Cm = 1.0
-    dt = 1.0e-2
+    val_sigma_i = 1.0
+    val_sigma_e = 2.0
+    val_gm = 1.0
+    val_Cm = 1.0
+    val_dt = 1.0e-2
     fem_element = ("Lagrange", 1)
     
     # Step 1: Generate a random cell shape
@@ -121,52 +146,50 @@ def solve_single_sample(grid_res: int, mesh_density: int):
     x_L, x_U, y_L, y_U = bounds
     
     # Step 2: Build geometry mesh and extract submeshes via emi_passive
-    (
-        omega, omega_i, omega_e, ct, ft, 
-        interior_to_parent, exterior_to_parent, e_vertex_to_parent
+    (omega, omega_e, omega_i, ct, ft, interior_to_parent, exterior_to_parent, e_vertex_to_parent
     ) = create_geometry(
-        mesh_density, x_L, x_U, y_L, y_U, 
-        int_marker, ext_marker, inter_marker, bnd_marker, comm=MPI.COMM_SELF
-    )
-    
-    # Step 3: Set up function spaces and measures
-    (
-        Vi, Ve, ui, ue, vi, ve, 
-        tr_ui, tr_ue, tr_vi, tr_ve, 
-        dxI, dxE, dGamma, i_res, e_res
-    ) = setup_spaces_and_measures(
-        omega, omega_i, omega_e, ct, ft, 
-        int_marker, ext_marker, inter_marker, fem_element
+    mesh_density, x_L, x_U, y_L, y_U, int_marker, ext_marker, inter_marker, bnd_marker, comm=MPI.COMM_SELF
     )
 
-    # Step 4: Setup sources
-    f, f_e, f_i = setup_realistic_souces(omega, omega_i, omega_e)
+    # Step 3: Define physical constants
+    (T, sigma_e, sigma_i) = create_physical_constants(omega, omega_e, omega_i, val_sigma_e, val_sigma_i, val_gm)
     
-    # Step 5: Create a, L and BCs
+    # Step 4: Set up function spaces and measures
+    (Ve, Vi, ue, ui, ve, vi, tr_ue, tr_ui, tr_ve, tr_vi, dxE, dxI, dGamma, e_res, i_res
+    ) = setup_spaces_and_measures(
+    omega, omega_e, omega_i, ct, ft, int_marker, ext_marker, inter_marker, fem_element
+    )
+
+    # Step 5: Setup sources
+    (f, f_e, f_i) = setup_realistic_sources(omega, omega_e, omega_i)
+    
+    # Step 6: Create a, L and BCs
     a, L, bc = create_variational_form_and_bcs(
-        omega, omega_i, omega_e, ft, Ve, ui, ue, vi, ve, 
-        tr_ui, tr_ue, tr_vi, tr_ve, dxI, dxE, dGamma,
+        omega, omega_e, omega_i, ft, Ve, ue, ui, ve, vi, 
+        tr_ue, tr_ui, tr_ve, tr_vi, dxE, dxI, dGamma,
         f, f_e, f_i, e_vertex_to_parent, exterior_to_parent, 
-        bnd_marker, sigma_i, sigma_e, Cm, dt
+        bnd_marker, sigma_e, sigma_i, T
     )
     
-    # Step 6: Solve the system
-    ui_sol, ue_sol = solve_emi_system(
-        a, L, bc, Vi, Ve, omega, omega_i, omega_e, 
-        sigma_e, sigma_i, Cm, dt,
-        ui, ue, vi, ve, dxI, dxE, 
+    # Step 7: Solve the system
+    ue_sol, ui_sol = solve_emi_system(
+        a, L, bc, Ve, Vi, omega_e, omega_i, 
+        sigma_e, sigma_i,
+        ue, ui, ve, vi, dxE, dxI, 
         interior_to_parent, exterior_to_parent
     )
     
-    # Step 7: Sample continuous mesh results onto uniform pixel arrays
-    phi, u_grid = mesh_to_pixels(ui_sol, ue_sol, omega_i, omega_e, bounds, grid_res)
+    # Step 8: Sample continuous mesh results onto uniform pixel arrays
+    phi, u_grid = mesh_to_pixels(ue_sol, ui_sol, omega_e, omega_i, bounds, grid_res)
     
+    # Returns the structured geometry mask and voltage field arrays for a single generated sample
     return phi, u_grid
 
-
-    
-
-def build_fno_dataset_parallel(total_samples: int, grid_res: int, mesh_density: int):
+def build_fno_dataset_parallel(
+    total_samples: int, 
+    grid_res: int, 
+    mesh_density: int
+) -> None:
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
     size = comm.Get_size()
@@ -234,7 +257,16 @@ def build_fno_dataset_parallel(total_samples: int, grid_res: int, mesh_density: 
 
 if __name__ == "__main__":
     start_time = time.perf_counter()
-    build_fno_dataset_parallel(total_samples=10, grid_res=64, mesh_density=32)
+    
+    # Control panel
+    total_samples = 1000
+    grid_res = 64
+    mesh_density = 32
+
+    # Build the dataset
+    # Run code:
+    # mpirun -n {number of CPUs} python generate_dataset.py
+    build_fno_dataset_parallel(total_samples, grid_res, mesh_density)
     
     comm = MPI.COMM_WORLD
     if comm.Get_rank() == 0:
