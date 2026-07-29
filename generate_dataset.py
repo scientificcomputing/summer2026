@@ -42,19 +42,20 @@ def geometry_randomizer(
 def sample_submesh_at_points(
     mesh: dolfinx.mesh.Mesh, 
     function: dolfinx.fem.Function, 
-    points: np.ndarray
+    points_3d: np.ndarray,
+    tree: dolfinx.geometry.BoundingBoxTree = None,
+    colliding_cells: dolfinx.geometry.CollisionList = None
 ) -> np.ndarray:
     """
     Helper function to robustly evaluate a FEniCSx function at arbitrary 2D grid points.
     Handles cell collisions on the specific submesh domain.
     """
-    points_3d = np.zeros((len(points), 3))
-    points_3d[:, :2] = points
     
-    tree = dolfinx.geometry.bb_tree(mesh, mesh.topology.dim)
-    cell_candidates = dolfinx.geometry.compute_collisions_points(tree, points_3d)
-    colliding_cells = dolfinx.geometry.compute_colliding_cells(mesh, cell_candidates, points_3d)
-    
+    if tree is None:
+        tree = dolfinx.geometry.bb_tree(mesh, mesh.topology.dim)
+        cell_candidates = dolfinx.geometry.compute_collisions_points(tree, points_3d)
+        colliding_cells = dolfinx.geometry.compute_colliding_cells(mesh, cell_candidates, points_3d)
+        
     eval_points = []
     eval_cells = []
     point_indices = []
@@ -65,7 +66,7 @@ def sample_submesh_at_points(
             eval_cells.append(colliding_cells.links(i)[0])
             point_indices.append(i)
             
-    vals = np.zeros(len(points))
+    vals = np.zeros(len(points_3d))
     if len(eval_points) > 0:
         eval_vals = function.eval(np.array(eval_points), np.array(eval_cells))
         vals[point_indices] = eval_vals.flatten()
@@ -110,7 +111,7 @@ def mesh_to_pixels(
     outside_coords = flat_points[~inside_mask]
     
     if len(inside_coords) > 0:
-        u_flat[inside_mask] = sample_submesh_at_points(omega_i, ui_sol, inside_coords)
+        u_flat[inside_mask] = sample_submesh_at_points(omega_i, ui_sol, inside_coords, tree_i, colliding_cells_i)
     if len(outside_coords) > 0:
         u_flat[~inside_mask] = sample_submesh_at_points(omega_e, ue_sol, outside_coords)
         
@@ -225,8 +226,8 @@ def build_fno_dataset_parallel(
         local_targets_arr = np.empty((0, grid_res, grid_res, 1), dtype=np.float32)
 
     # Gather data from all MPI ranks to Rank 0
-    all_inputs = comm.gather(local_inputs, root=0)
-    all_targets = comm.gather(local_targets, root=0)
+    all_inputs = comm.gather(local_inputs_arr, root=0)
+    all_targets = comm.gather(local_targets_arr, root=0)
 
     if rank == 0:
         # Filter out empty arrays before concatenating
@@ -244,8 +245,8 @@ def build_fno_dataset_parallel(
         
         
         if valid_inputs:
-            final_inputs = np.concatenate(all_inputs, axis=0)
-            final_targets = np.concatenate(all_targets, axis=0)
+            final_inputs = np.concatenate(valid_inputs, axis=0)
+            final_targets = np.concatenate(valid_targets, axis=0)
     
             # Save dataset to disk
             output_filename = "digicells_fno_dataset.npz"
