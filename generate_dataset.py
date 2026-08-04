@@ -6,6 +6,7 @@ import time
 
 # Import solver functions directly from emi_passive.py
 from emi_passive import (
+    get_shape_marker,
     create_geometry,
     create_physical_constants,
     setup_realistic_sources,
@@ -15,36 +16,37 @@ from emi_passive import (
 )
 
 def geometry_randomizer(
-    min_size: float = 0.2, 
-    max_size: float = 0.6
+    min_r: float = 0.15, 
+    max_r: float = 0.35
 ) -> tuple:
     """
-    Picks a random rectangular cell geometry ensuring it stays completely 
-    inside the global domain [0, 1] x [0, 1].
+    Picks parameters for a random irregular cell geometry ensuring it
+    stays completely inside the global domain [0,1] x [0,1].
     """
-    # 1. Pick a random width and height within allowed limits
-    width = np.random.uniform(min_size, max_size)
-    height = np.random.uniform(min_size, max_size)
     
-    # 2. Pick a random center point (x, y) such that the rectangle fits inside [0,1]^2
-    x_center = np.random.uniform(width / 2.0, 1.0 - (width / 2.0))
-    y_center = np.random.uniform(height / 2.0, 1.0 - (height / 2.0))
+    base_r = np.random.uniform(min_r, max_r)
+
+    # Generate 3 to 5 random irregular bumps
+    num_bumps = np.random.randint(3,6)
+    amplitudes = np.random.uniform(0.01, 0.04, num_bumps).tolist()
+    phases = np.random.uniform(0.0, 2 * np.pi, num_bumps).tolist()
+
+    # Calculate the absolute maximum radius to prevent boundary clipping
+    max_radius = base_r + sum(amplitudes) + 1e-3
+
+    # Pick a random center point ensuring the cell fits inside [0,1]^2
+    x_c = np.random.uniform(max_radius, 1.0 - max_radius)
+    y_c = np.random.uniform(max_radius, 1.0 - max_radius)
+
     
-    # 3. Calculate resulting boundaries
-    x_L = x_center - (width / 2.0)
-    x_U = x_center + (width / 2.0)
-    y_L = y_center - (height / 2.0)
-    y_U = y_center + (height / 2.0)
-    
-    # Returns the boundaries of the rectangle
-    return (x_L, x_U, y_L, y_U)
+    return (x_c, y_c, base_r, amplitudes, phases)
 
 def sample_submesh_at_points(
     mesh: dolfinx.mesh.Mesh, 
     function: dolfinx.fem.Function, 
     points_3d: np.ndarray,
     tree: dolfinx.geometry.BoundingBoxTree = None,
-    colliding_cells: dolfinx.geometry.CollisionList = None
+    colliding_cells: dolfinx.graph.adjacencylist = None
 ) -> np.ndarray:
     """
     Helper function to robustly evaluate a FEniCSx function at arbitrary 2D grid points.
@@ -68,7 +70,11 @@ def sample_submesh_at_points(
             
     vals = np.zeros(len(points_3d))
     if len(eval_points) > 0:
-        eval_vals = function.eval(np.array(eval_points), np.array(eval_cells))
+        # Enforce exact data types for the C++ backend
+        pts_array = np.array(eval_points, dtype = np.float64)
+        cells_array = np.array(eval_cells, dtype = np.int32)        
+        
+        eval_vals = function.eval(pts_array, cells_array)
         vals[point_indices] = eval_vals.flatten()
     
     # Returns the evaluated function values mapped to the target point indices
@@ -79,13 +85,11 @@ def mesh_to_pixels(
     ui_sol: dolfinx.fem.Function, 
     omega_e: dolfinx.mesh.Mesh, 
     omega_i: dolfinx.mesh.Mesh, 
-    boundaries: tuple, 
     grid_resolution: int
 ) -> tuple:
     """
     Turns the irregular FEniCSx triangular submesh outputs into a structured pixel grid.
     """
-    x_L, x_U, y_L, y_U = boundaries
     
     x_lin = np.linspace(0.0, 1.0, grid_resolution)
     y_lin = np.linspace(0.0, 1.0, grid_resolution)
@@ -107,11 +111,11 @@ def mesh_to_pixels(
     phi_flat = np.where(inside_mask, 1.0, 0.0)
     u_flat = np.zeros_like(phi_flat)
     
-    inside_coords = flat_points[inside_mask]
-    outside_coords = flat_points[~inside_mask]
+    inside_coords = points_3d[inside_mask]
+    outside_coords = points_3d[~inside_mask]
     
     if len(inside_coords) > 0:
-        u_flat[inside_mask] = sample_submesh_at_points(omega_i, ui_sol, inside_coords, tree_i, colliding_cells_i)
+        u_flat[inside_mask] = sample_submesh_at_points(omega_i, ui_sol, inside_coords)
     if len(outside_coords) > 0:
         u_flat[~inside_mask] = sample_submesh_at_points(omega_e, ue_sol, outside_coords)
         
@@ -143,13 +147,19 @@ def solve_single_sample(
     fem_element = ("Lagrange", 1)
     
     # Step 1: Generate a random cell shape
-    bounds = geometry_randomizer(min_size=0.15, max_size=0.55)
-    x_L, x_U, y_L, y_U = bounds
+    shape_params = geometry_randomizer(min_r=0.15, max_r=0.25)
+    x_c, y_c, base_r, amplitudes, phases = shape_params
     
     # Step 2: Build geometry mesh and extract submeshes via emi_passive
+    marker_fn = get_shape_marker(
+        shape_type = "irregular_cell",
+        x_c = x_c, y_c = y_c, base_r = base_r,
+        amplitudes = amplitudes, phases = phases
+    )
+    
     (omega, omega_e, omega_i, ct, ft, interior_to_parent, exterior_to_parent, e_vertex_to_parent
     ) = create_geometry(
-    mesh_density, x_L, x_U, y_L, y_U, int_marker, ext_marker, inter_marker, bnd_marker, comm=MPI.COMM_SELF
+    mesh_density, marker_fn, int_marker, ext_marker, inter_marker, bnd_marker, comm=MPI.COMM_SELF
     )
 
     # Step 3: Define physical constants
@@ -181,7 +191,7 @@ def solve_single_sample(
     )
     
     # Step 8: Sample continuous mesh results onto uniform pixel arrays
-    phi, u_grid = mesh_to_pixels(ue_sol, ui_sol, omega_e, omega_i, bounds, grid_res)
+    phi, u_grid = mesh_to_pixels(ue_sol, ui_sol, omega_e, omega_i, grid_res)
     
     # Returns the structured geometry mask and voltage field arrays for a single generated sample
     return phi, u_grid
@@ -261,8 +271,8 @@ if __name__ == "__main__":
     
     # Control panel
     total_samples = 1000
-    grid_res = 64
-    mesh_density = 32
+    grid_res = 128
+    mesh_density = 128
 
     # Build the dataset
     # Run code:

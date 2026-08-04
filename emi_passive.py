@@ -21,8 +21,47 @@ import numpy as np
 import scifem
 
 
+def get_shape_marker(
+    shape_type: str, **kwargs
+) -> callable:
+    """
+    Returns a marker function for dolfinx based on the requested shape
+    """
+    if shape_type == "rectangle":
+        x_L = kwargs.get("x_L", 0.25)
+        x_U = kwargs.get("x_U", 0.75)
+        y_L = kwargs.get("y_L", 0.25)
+        y_U = kwargs.get("y_U", 0.75)
+
+        def marker(x):
+            return (x[0] >= x_L - 1e-12) & (x[0] <= x_U + 1e-12) & \
+                   (x[1] >= y_L - 1e-12) & (x[1] <= y_U + 1e-12)
+        return marker
+    
+    elif shape_type == "irregular_cell":
+        x_c = kwargs.get("x_c", 0.5)
+        y_c = kwargs.get("y_c", 0.5)
+        base_r = kwargs.get("base_r", 0.2)
+        amplitudes = kwargs.get("amplitudes", [0.03, 0.02, 0.01])
+        phases = kwargs.get("phases", [0.0, 1.5, 3.14])
+
+        def marker(x):
+            dx = x[0] - x_c
+            dy = x[1] - y_c
+            theta = np.arctan2(dy, dx)
+            dist = np.sqrt(dx**2 + dy**2)
+
+            r_theta = base_r
+            for k, (A, phi) in enumerate(zip(amplitudes, phases), start=1):
+                r_theta += A * np.sin(k * theta + phi)
+            
+            return dist <= r_theta + 1e-12
+        return marker
+    else:
+        raise ValueError(f"Unknown shape_type: {shape_type}") 
+
 def create_geometry(
-    M: int, x_L: float, x_U: float, y_L: float, y_U: float, 
+    M: int, marker_function: callable, 
     interior_marker: int, exterior_marker: int, 
     interface_marker: int, boundary_marker: int, comm=MPI.COMM_WORLD
 ) -> tuple:
@@ -31,22 +70,6 @@ def create_geometry(
     and extracts the submeshes for the intracellular and extracellular domains.
     """
 
-    # --- 1. Define the bounds of the cell ---
-    def lower_bound(x, i, bound, tol=1e-12):
-        return x[i] >= bound - tol
-
-    def upper_bound(x, i, bound, tol=1e-12):
-        return x[i] <= bound + tol
-
-    def omega_interior_marker(x, tol=1e-12):
-        # Defines a rectangular box representing the cell based on the given coordinates
-        return (
-            lower_bound(x, 0, x_L, tol=tol)
-            & lower_bound(x, 1, y_L, tol=tol)
-            & upper_bound(x, 0, x_U, tol=tol)
-            & upper_bound(x, 1, y_U, tol=tol)
-        )
-
     # --- 2. Create the main mesh ---
     omega = dolfinx.mesh.create_unit_square(
         comm, M, M, ghost_mode=dolfinx.mesh.GhostMode.shared_facet
@@ -54,7 +77,7 @@ def create_geometry(
 
     # --- 3. Locate and tag subdomains (Cell Tags)
     interior_cells = dolfinx.mesh.locate_entities(
-        omega, omega.topology.dim, omega_interior_marker
+        omega, omega.topology.dim, marker_function
     )
 
     cell_map = omega.topology.index_map(omega.topology.dim)
@@ -197,7 +220,7 @@ def setup_mms_sources(
 
     # --- 1. Define the exact solution ---
     x, y = SpatialCoordinate(omega)
-    ue_exact = sin(pi * (x + y))
+    ue_exact = x + sin(pi * x) * sin(pi * y)
     ui_exact = sigma_e / sigma_i * ue_exact + cos(pi * (x - x_L) * (x - x_U)) * cos(
         pi * (y - y_L) * (y - y_U)
     )
@@ -436,7 +459,7 @@ def plot_convergence(
 
 if __name__ == "__main__":
     # --- CONTROL PANEL ---
-    M_values = [32]
+    M_values = [16, 32, 64, 128, 256]
     h_values = []
     errors_ui = []
     errors_ue = []
@@ -470,9 +493,19 @@ if __name__ == "__main__":
         PETSc.Sys.Print(f"==========================================")
 
         # --- PIPELINE ---
-        # 1. Build geometry
+        
+        # 1a. Generate the shape marker ("rectangle" or "irregular_cell") 
+        my_marker = get_shape_marker(
+            shape_type = "rectangle",
+            x_L = 0.25, x_U = 0.75, y_L = 0.25, y_U = 0.75
+            #x_c = 0.5, y_c = 0.5, base_r = 0.25,
+            #amplitudes = [0.05, 0.03, 0.02, 0.01],
+            #phases = [0.0, 1.2, 2.5, 0.8]
+        )
+
+        # 1b. Build geometry
         (omega, omega_e, omega_i, ct, ft, interior_to_parent, exterior_to_parent, e_vertex_to_parent
-        ) = create_geometry(M, x_L, x_U, y_L, y_U, interior_marker, exterior_marker, interface_marker, boundary_marker)
+        ) = create_geometry(M, my_marker, interior_marker, exterior_marker, interface_marker, boundary_marker)
 
         # Compute T and define sigma_e and sigma_i as dolfinx.fem.Constants
         (T, sigma_e, sigma_i) = create_physical_constants(omega, omega_e, omega_i, val_sigma_e, val_sigma_i, val_gm)
@@ -482,13 +515,13 @@ if __name__ == "__main__":
         ) = setup_spaces_and_measures(omega, omega_e, omega_i, ct, ft, interior_marker, exterior_marker, interface_marker, fem_element)
     
         # 3a. Find the source terms, given an exact solution
-        """
         (f, f_e, f_i, ue_exact, ui_exact
         ) = setup_mms_sources(omega, omega_e, omega_i, x_L, x_U, y_L, y_U, sigma_e, sigma_i, T, e_res)
-        """
 
         # 3b. Define source terms. Alternative to setup_mms_sources
+        """
         (f, f_e, f_i) = setup_realistic_sources(omega, omega_e, omega_i)
+        """
 
         # 4. Create variational form and boundary conditions
         (a, L, bc
@@ -504,7 +537,7 @@ if __name__ == "__main__":
         if M == M_values[-1]:
             save_results(ue_sol, ui_sol, omega_e, omega_i)
 
-        """
+        
         # 7. Computing L2 error using the new function
         entity_maps = [interior_to_parent, exterior_to_parent]
         L2_ue, L2_ui = compute_l2_error(ue_sol, ui_sol, ue_exact, ui_exact, dxE, dxI, entity_maps)
@@ -514,11 +547,10 @@ if __name__ == "__main__":
         h_values.append(1.0 / M)
         errors_ui.append(L2_ui)
         errors_ue.append(L2_ue)
-        """
+        
 
-    """
+    
     # 8. Plot and save the result
     plot_convergence(h_values, errors_ue, errors_ui)
-    """
-
+    
     
