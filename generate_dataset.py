@@ -228,12 +228,13 @@ def build_fno_dataset_parallel(
 
     # Convert to numpy arrays
     if len(local_inputs) > 0:
-        local_inputs_arr = np.array(local_inputs, dtype=np.float32)[..., np.newaxis]
-        local_targets_arr = np.array(local_targets, dtype=np.float32)[..., np.newaxis]
+        # Uses np.expand_dims to insert the channel dimension at axis 1
+        local_inputs_arr = np.expand_dims(np.array(local_inputs, dtype=np.float32), axis = 1)
+        local_targets_arr = np.expand_dims(np.array(local_targets, dtype=np.float32), axis = 1)
     else:
-        # Failsafe for rank that generated 0 samples
-        local_inputs_arr = np.empty((0, grid_res, grid_res, 1), dtype=np.float32)
-        local_targets_arr = np.empty((0, grid_res, grid_res, 1), dtype=np.float32)
+        # Failsafe for rank that generated 0 samples. Shape is now (0, 1, H, W)
+        local_inputs_arr = np.empty((0, 1, grid_res, grid_res), dtype=np.float32)
+        local_targets_arr = np.empty((0, 1, grid_res, grid_res), dtype=np.float32)
 
     # Gather data from all MPI ranks to Rank 0
     all_inputs = comm.gather(local_inputs_arr, root=0)

@@ -22,8 +22,8 @@ def verify_saved_dataset(filename="digicells_fno_dataset.npz"):
 
     # Check if the array is 3D or 4D and slice accordingly
     if inputs.ndim == 4:
-        phi_sample = inputs[sample_idx, :, :, 0]
-        u_sample = targets[sample_idx, :, :, 0]
+        phi_sample = inputs[sample_idx, 0, :, :]
+        u_sample = targets[sample_idx, 0, :, :]
     else:
         phi_sample = inputs[sample_idx, :, :]
         u_sample = targets[sample_idx, :, :]
