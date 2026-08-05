@@ -217,5 +217,18 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# npz
+# --- Datasets & Model Weights ---
 *.npz
+*.pth
+*.pt
+
+# --- FEniCSx / ADIOS2 Simulation Output Folders ---
+*.bp/
+
+# --- Generated Plots and Images ---
+*.png
+
+# --- Python Cache & Environment ---
+__pycache__/
+*.pyc
+.pytest_cache/

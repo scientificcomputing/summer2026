@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 class H1Loss(nn.Module):
     """
@@ -15,16 +16,18 @@ class H1Loss(nn.Module):
         l2_loss = torch.mean((pred - target) ** 2)
 
         # 2. Calculate E_1: The H1 semi-norm
-        # We use centered finite differences to approximate the derivatives along 
-        # the X (width) and Y (height) axes for both the prediction and target.
+        # Pad the spatial dimensions by 1 on all sides to maintain the original tensor shape 
+        # after the finite difference operation.
+        pred_pad = F.pad(pred, (1, 1, 1, 1), mode='replicate')
+        target_pad = F.pad(target, (1, 1, 1, 1), mode='replicate')
         
         # Gradients along the X-axis
-        pred_dx = (pred[..., :, 2:] - pred[..., :, :-2]) / 2.0
-        target_dx = (target[..., :, 2:] - target[..., :, :-2]) / 2.0
+        pred_dx = (pred_pad[..., :, 2:] - pred_pad[..., :, :-2]) / 2.0
+        target_dx = (target_pad[..., :, 2:] - target_pad[..., :, :-2]) / 2.0
         
         # Gradients along the Y-axis
-        pred_dy = (pred[..., 2:, :] - pred[..., :-2, :]) / 2.0
-        target_dy = (target[..., 2:, :] - target[..., :-2, :]) / 2.0
+        pred_dy = (pred_pad[..., 2:, :] - pred_pad[..., :-2, :]) / 2.0
+        target_dy = (target_pad[..., 2:, :] - target_pad[..., :-2, :]) / 2.0
         
         # MSE of the spatial gradients
         h1_x_loss = torch.mean((pred_dx - target_dx) ** 2)
