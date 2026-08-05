@@ -22,6 +22,12 @@ class UnitGaussianNormalizer:
         """Un-standardizes the tensor back to its original scale."""
         return (tensor * (self.std + self.eps)) + self.mean
 
+    def to(self, device):
+        """Moves the mean and std tensors to the specified device."""
+        self.mean = self.mean.to(device)
+        self.std = self.std.to(device)
+        return self
+
 class DigiCellsDataset(Dataset):
     def __init__(self, npz_file_path="digicells_fno_dataset.npz"):
         """
@@ -79,16 +85,23 @@ def get_dataloaders(file_path="digicells_fno_dataset.npz", batch_size=32, train_
     # Randomly split the dataset
     train_dataset, val_dataset = random_split(full_dataset, [train_size, val_size])
     
-    print("Computing normalization statistics from the training split...")
-    # Extract just the training data to calculate statistics safely
+    print("Computing normalization statistics from a subset of the training split...")
+    # Extract up to 500 random training samples to calculate statistics safely
     train_indices = train_dataset.indices
-    train_inputs = full_dataset.inputs[train_indices]
-    train_targets = full_dataset.targets[train_indices]
+    subset_size = min(500, len(train_indices))
+    subset_indices = train_indices[:subset_size]
     
-    # Initialize normalizers
-    input_normalizer = UnitGaussianNormalizer(train_inputs)
-    target_normalizer = UnitGaussianNormalizer(train_targets)
+    train_inputs_subset = full_dataset.inputs[subset_indices]
+    train_targets_subset = full_dataset.targets[subset_indices]
     
+    # Initialize normalizers using the subset
+    input_normalizer = UnitGaussianNormalizer(train_inputs_subset)
+    target_normalizer = UnitGaussianNormalizer(train_targets_subset)
+    
+    # Free up the subset memory explicitly
+    del train_inputs_subset
+    del train_targets_subset
+
     print("Normalizing the dataset...")
     # Apply normalization to the entire dataset in memory
     full_dataset.inputs = input_normalizer.encode(full_dataset.inputs)
