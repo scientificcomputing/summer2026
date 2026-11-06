@@ -36,11 +36,11 @@ def verify_saved_dataset(filename="digicells_fno_dataset.npz"):
     fig, axes = plt.subplots(1, 2, figsize=(10, 4))
     
     im0 = axes[0].imshow(phi_sample.T, origin='lower', extent=[0, 1, 0, 1], cmap='gray')
-    axes[0].set_title("Input: Cell Geometry ($\phi$ a.k.a mask)")
+    axes[0].set_title(r"Input: Cell Geometry ($\phi$ a.k.a mask)")
     fig.colorbar(im0, ax=axes[0])
     
     im1 = axes[1].imshow(u_sample.T, origin='lower', extent=[0, 1, 0, 1], cmap='viridis')
-    axes[1].set_title("Target: Voltage Solution ($u$)")
+    axes[1].set_title(r"Target: Voltage Solution ($u$)")
     fig.colorbar(im1, ax=axes[1])
     
     plt.tight_layout()

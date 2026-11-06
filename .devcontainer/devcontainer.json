@@ -1,0 +1,7 @@
+{
+  "name": "EMI FEniCSx",
+  "build": { "dockerfile": "../Dockerfile" },
+  "workspaceMount": "source=${localWorkspaceFolder},target=/root/shared,type=bind",
+  "workspaceFolder": "/root/shared",
+  "customizations": { "vscode": { "extensions": ["ms-python.python"] } }
+}

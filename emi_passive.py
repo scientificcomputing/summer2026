@@ -19,6 +19,7 @@ from ufl import (
 )
 import numpy as np
 import scifem
+import time
 
 
 def get_shape_marker(
@@ -487,6 +488,8 @@ if __name__ == "__main__":
     # Finite Element parameters
     fem_element = ("Lagrange", 1)
 
+    time_collected = []
+
     for M in M_values:
         PETSc.Sys.Print(f"\n==========================================")
         PETSc.Sys.Print(f"Running EMI system for M = {M} (h = {1.0/M:.4f})")
@@ -502,6 +505,8 @@ if __name__ == "__main__":
             #amplitudes = [0.05, 0.03, 0.02, 0.01],
             #phases = [0.0, 1.2, 2.5, 0.8]
         )
+
+        start_time = time.perf_counter()
 
         # 1b. Build geometry
         (omega, omega_e, omega_i, ct, ft, interior_to_parent, exterior_to_parent, e_vertex_to_parent
@@ -533,6 +538,9 @@ if __name__ == "__main__":
         ) = solve_emi_system(a, L, bc, Ve, Vi, omega_e, omega_i, sigma_e, sigma_i, ue, ui, ve, vi, dxE, dxI, 
         interior_to_parent, exterior_to_parent) 
 
+        elapsed_time = time.perf_counter() - start_time
+        time_collected.append(elapsed_time)
+
         # 6. Saving results (Only runs on the finest M to avoid unnecessary file writes)
         if M == M_values[-1]:
             save_results(ue_sol, ui_sol, omega_e, omega_i)
@@ -547,6 +555,8 @@ if __name__ == "__main__":
         h_values.append(1.0 / M)
         errors_ui.append(L2_ui)
         errors_ue.append(L2_ue)
+    
+        PETSc.Sys.Print(f"Time for one geometry (M = {M}): {elapsed_time * 1000:.2f} ms")
         
 
     

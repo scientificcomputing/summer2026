@@ -83,8 +83,10 @@ def get_dataloaders(file_path="digicells_fno_dataset.npz", batch_size=32, train_
     val_size = total_samples - train_size
     
     # Randomly split the dataset
-    train_dataset, val_dataset = random_split(full_dataset, [train_size, val_size])
-    
+    train_dataset, val_dataset = random_split(
+    full_dataset, [train_size, val_size],
+    generator=torch.Generator().manual_seed(2026)
+)
     print("Computing normalization statistics from a subset of the training split...")
     # Extract up to 500 random training samples to calculate statistics safely
     train_indices = train_dataset.indices

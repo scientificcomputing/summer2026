@@ -67,19 +67,19 @@ def evaluate_model():
     sample_idx = 0
     
     # Extract channel 0 (the geometry mask) from the input
-    mask = inputs[sample_idx, 0, :, :].numpy()
+    mask = inputs[sample_idx, 0, :, :].cpu().numpy()
     
     # Extract the physical target, prediction, and error
-    target_img = targets_phys[sample_idx, 0, :, :].numpy()
-    pred_img = preds_phys[sample_idx, 0, :, :].numpy()
-    error_img = abs_error[sample_idx, 0, :, :].numpy()
+    target_img = targets_phys[sample_idx, 0, :, :].cpu().numpy()
+    pred_img = preds_phys[sample_idx, 0, :, :].cpu().numpy()
+    error_img = abs_error[sample_idx, 0, :, :].cpu().numpy()
 
     # Set up a 1x4 plot
     fig, axes = plt.subplots(1, 4, figsize=(20, 4))
     
     # Plot 1: Geometry Mask
     im0 = axes[0].imshow(mask.T, origin='lower', extent=[0, 1, 0, 1], cmap='gray')
-    axes[0].set_title("Input Geometry ($\phi$)")
+    axes[0].set_title(r"Input Geometry ($\phi$)")
     fig.colorbar(im0, ax=axes[0], fraction=0.046, pad=0.04)
 
     # Plot 2: Ground Truth (FEniCSx)
@@ -88,12 +88,12 @@ def evaluate_model():
     vmax = max(target_img.max(), pred_img.max())
     
     im1 = axes[1].imshow(target_img.T, origin='lower', extent=[0, 1, 0, 1], cmap='viridis', vmin=vmin, vmax=vmax)
-    axes[1].set_title("Ground Truth Voltage ($u$)")
+    axes[1].set_title(r"Ground Truth Voltage ($u$)")
     fig.colorbar(im1, ax=axes[1], fraction=0.046, pad=0.04)
 
     # Plot 3: FNO Prediction
     im2 = axes[2].imshow(pred_img.T, origin='lower', extent=[0, 1, 0, 1], cmap='viridis', vmin=vmin, vmax=vmax)
-    axes[2].set_title("FNO Predicted Voltage ($u_\theta$)")
+    axes[2].set_title(r"FNO Predicted Voltage ($u_\theta$)")
     fig.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04)
 
     # Plot 4: Absolute Error
