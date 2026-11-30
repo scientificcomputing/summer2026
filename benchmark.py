@@ -1,86 +1,115 @@
-import torch
-import time
-import numpy as np
+"""
+Times the trained FNO and prints the speedup table (Table 3) and the break-even point.
+
+Run on the host (GPU), AFTER benchmark_fenicsx.py has written results/fenicsx_timing.json:
+    python benchmark.py --tag baseline
+"""
+import argparse
+import json
 import os
+import time
 
-from fno_model import EMI_FNO
-from dataset import get_dataloaders
+import numpy as np
+import torch
 
-def benchmark_model():
-    # --- 1. Setup ---
-    MODEL_PATH = "best_emi_fno_model.pth"
-    DATA_PATH = "digicells_fno_dataset.npz"
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Benchmarking FNO on device: {device}")
+import config as C
+from dataset import get_test_set
+from evaluate import load_run
 
-    # --- 2. Load Data ---
-    print("Loading a single sample for inference...")
-    # Batch size 1 simulates real-world sequential predictions
-    _, val_loader, _, _ = get_dataloaders(
-        file_path=DATA_PATH, 
-        batch_size=1, 
-        train_split=0.8
-    )
-    
-    inputs, _ = next(iter(val_loader))
-    inputs = inputs.to(device)
 
-    # --- 3. Load Model ---
-    model = EMI_FNO(modes1=16, modes2=16, width=20, padding=8).to(device)
-    if os.path.exists(MODEL_PATH):
-        model.load_state_dict(torch.load(MODEL_PATH, map_location=device, weights_only=True))
-        print("Loaded trained model weights.")
+def time_model(model, x, device, n_runs=100, n_warmup=10) -> np.ndarray:
+    """Seconds per forward pass, after warm-up."""
+    def sync():
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+    with torch.no_grad():
+        for _ in range(n_warmup):
+            model(x)
+            sync()
+        times = []
+        for _ in range(n_runs):
+            t0 = time.perf_counter()
+            model(x)
+            sync()
+            times.append(time.perf_counter() - t0)
+    return np.array(times)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tag", default="baseline")
+    parser.add_argument("--batch", type=int, default=64)
+    args = parser.parse_args()
+
+    cpu = torch.device("cpu")
+    model_cpu, cfg, _ = load_run(args.tag, cpu)
+    test_set, _ = get_test_set(cfg["res"])
+    x1 = test_set[0][0].unsqueeze(0)
+    xb = torch.stack([test_set[i][0] for i in range(min(args.batch, len(test_set)))])
+    nb = len(xb)
+
+    rows = []  # (method, hardware, ms per sample, std)
+
+    # CPU, one thread: same resources as the FEniCSx timing
+    torch.set_num_threads(1)
+    t = time_model(model_cpu, x1, cpu, n_runs=50)
+    rows.append(("FNO, batch 1", "CPU, 1 thread", 1000 * t.mean(), 1000 * t.std()))
+
+    if torch.cuda.is_available():
+        gpu = torch.device("cuda")
+        gpu_name = torch.cuda.get_device_name(0)
+        model_gpu, _, _ = load_run(args.tag, gpu)
+        t = time_model(model_gpu, x1.to(gpu), gpu)
+        rows.append(("FNO, batch 1", f"GPU ({gpu_name})", 1000 * t.mean(), 1000 * t.std()))
+        t = time_model(model_gpu, xb.to(gpu), gpu)
+        rows.append((f"FNO, batch {nb}", f"GPU ({gpu_name})", 1000 * t.mean() / nb, 1000 * t.std() / nb))
     else:
-        print("Warning: Trained weights not found. Benchmarking with random initialization.")
-    model.eval()
+        print("Warning: no GPU found, GPU rows skipped.")
 
-    # --- 4. Warm-up Phase ---
-    # PyTorch allocates memory dynamically. The first few runs are always slower.
-    print("Warming up model...")
-    with torch.no_grad():
-        for _ in range(10):
-            _ = model(inputs)
-            if device.type == 'cuda':
-                torch.cuda.synchronize()
+    fen_path = os.path.join(C.RESULTS_DIR, "fenicsx_timing.json")
+    fen = None
+    if os.path.exists(fen_path):
+        with open(fen_path) as fh:
+            fen = json.load(fh)
+        rows = [("FEniCSx, assembly + solve", "CPU, 1 core", fen["solve_ms_mean"], fen["solve_ms_std"]),
+                ("FEniCSx, end-to-end", "CPU, 1 core", fen["total_ms_mean"], fen["total_ms_std"])] + rows
+    else:
+        print(f"Warning: {fen_path} not found; run benchmark_fenicsx.py first for the speedup column.")
 
-    # --- 5. Benchmarking Phase ---
-    NUM_RUNS = 100
-    times = []
-    
-    print(f"Running {NUM_RUNS} inference iterations...")
-    with torch.no_grad():
-        for _ in range(NUM_RUNS):
-            start_time = time.perf_counter()
-            
-            _ = model(inputs)
-            
-            # GPU synchronization ensures we don't stop the timer before the GPU finishes
-            if device.type == 'cuda':
-                torch.cuda.synchronize()
-                
-            end_time = time.perf_counter()
-            times.append((end_time - start_time) * 1000) # Convert to milliseconds
+    ref = fen["total_ms_mean"] if fen else None
+    print("\n" + "=" * 78)
+    print(f"{'Method':<28}{'Hardware':<30}{'ms / sample':>12}{'speedup':>8}")
+    print("-" * 78)
+    latex = []
+    for method, hw, ms, sd in rows:
+        sp = f"{ref / ms:,.0f}" if ref and not method.startswith("FEniCSx") else ("1" if method.endswith("end-to-end") else "--")
+        print(f"{method:<28}{hw:<30}{ms:>12.3f}{sp:>8}")
+        latex.append(f"{method} & {hw} & {ms:.4g} $\\pm$ {sd:.2g} & {sp} \\\\")
+    print("=" * 78)
+    print("\nLaTeX rows for Table 3:")
+    print("\n".join(latex))
 
-    # --- 6. Results and Speedup Calculation ---
-    avg_time_ms = np.mean(times)
-    std_time_ms = np.std(times)
-    
-    print("\n" + "="*50)
-    print("            PERFORMANCE BENCHMARK")
-    print("="*50)
-    print(f"Hardware:                   {device.type.upper()}")
-    print(f"FNO Average Inference Time: {avg_time_ms:.3f} ms")
-    print(f"FNO Standard Deviation:     {std_time_ms:.3f} ms")
-    
-    # Provide a placeholder for the user's FEniCSx solve time
-    fenicsx_est_time_ms = 55.0
-    
-    print("\n--- Speedup Comparison ---")
-    print(f"Assumed FEniCSx solve time: {fenicsx_est_time_ms:.1f}")
-    print(f"Estimated Speedup Factor:   {fenicsx_est_time_ms / avg_time_ms:,.0f}x faster")
-    print("="*50)
-    print("Note: To get your exact speedup, time a single run of your emi_passive.py")
-    print("script and replace 'fenicsx_est_time_ms' in this code with your actual time.")
+    # Break-even: data generation + training vs. time saved per evaluation
+    out = {"rows": [dict(method=m, hardware=h, ms=ms, std=sd) for m, h, ms, sd in rows]}
+    summary_path = os.path.join(C.RUNS_DIR, args.tag, "summary.json")
+    if fen and os.path.exists(C.INFO_PATH) and os.path.exists(summary_path):
+        info = np.load(C.INFO_PATH)
+        gen_cpu_s = float(info["times"][:, 3].sum())
+        with open(summary_path) as fh:
+            train_s = json.load(fh)["train_time_s"]
+        fno_ms = rows[-1][2]  # fastest row (GPU batched if available)
+        saved_s = (ref - fno_ms) / 1000
+        break_even = (gen_cpu_s + train_s) / saved_s
+        print(f"\nData generation: {gen_cpu_s / 3600:.2f} core-hours; training: {train_s / 3600:.2f} h")
+        print(f"The FNO pays off after about {break_even:,.0f} evaluations "
+              f"(one-off cost / time saved per evaluation).")
+        out.update(gen_core_hours=gen_cpu_s / 3600, train_hours=train_s / 3600, break_even=break_even)
+
+    os.makedirs(C.RESULTS_DIR, exist_ok=True)
+    with open(os.path.join(C.RESULTS_DIR, "speedup.json"), "w") as fh:
+        json.dump(out, fh, indent=2)
+
 
 if __name__ == "__main__":
-    benchmark_model()
+    main()

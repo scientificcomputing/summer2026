@@ -1,110 +1,106 @@
-import torch
-import numpy as np
-import matplotlib.pyplot as plt
+"""
+Evaluates a trained run on the TEST set at several grid resolutions.
+
+    python evaluate.py --tag baseline                 (all grids in config.TEST_GRIDS)
+    python evaluate.py --tag baseline --res 64 256
+
+Writes:
+    runs/<tag>/test_g<res>.npz   per-sample metrics, predictions and cell ids
+    results/summary.csv          one row per (run, test resolution); re-running replaces the row
+"""
+import argparse
+import csv
 import os
 
-# Import your custom modules
-from dataset import get_dataloaders
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+import config as C
+from dataset import get_test_set
 from fno_model import EMI_FNO
+from metrics import METRICS, compute_metrics
 
-def evaluate_model():
-    # --- 1. Configuration ---
-    MODEL_PATH = "best_emi_fno_model.pth"
-    DATA_PATH = "digicells_fno_dataset.npz"
-    BATCH_SIZE = 8
-    
-    # We know we are running on CPU, so we explicitly set it
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Running evaluation on: {device}")
+SUMMARY_PATH = os.path.join(C.RESULTS_DIR, "summary.csv")
 
-    # --- 2. Load the Data and Normalizers ---
-    print("Loading validation data...")
-    # We only need the validation loader and the output normalizer
-    _, val_loader, _, out_norm = get_dataloaders(
-        file_path=DATA_PATH, 
-        batch_size=BATCH_SIZE, 
-        train_split=0.8
-    )
-    
-    # Ensure normalizer is on the correct device
-    out_norm = out_norm.to(device)
 
-    # --- 3. Load the Trained Model ---
-    print("Loading trained model weights...")
-    model = EMI_FNO(modes1=16, modes2=16, width=20, padding=8).to(device)
-    
-    if not os.path.exists(MODEL_PATH):
-        print(f"Error: {MODEL_PATH} not found. Please wait for training to finish!")
-        return
+def load_run(tag: str, device: torch.device) -> tuple:
+    ckpt = torch.load(os.path.join(C.RUNS_DIR, tag, "model.pth"), map_location=device, weights_only=True)
+    cfg = ckpt["config"]
+    model = EMI_FNO(cfg["modes"], cfg["modes"], cfg["width"], cfg["pad_frac"]).to(device)
+    model.load_state_dict(ckpt["state_dict"])
+    model.eval()
+    return model, cfg, ckpt["n_params"]
 
-    # map_location=device ensures it loads safely even if trained on a different hardware setup
-    model.load_state_dict(torch.load(MODEL_PATH, map_location=device, weights_only=True))
-    model.eval() # Set model to evaluation mode
 
-    # --- 4. Run Inference on a Single Batch ---
-    print("Running inference on a validation batch...")
-    inputs, targets_normalized = next(iter(val_loader))
-    inputs = inputs.to(device)
-    targets_normalized = targets_normalized.to(device)
-
+def run_test(model, res: int, device, batch_size: int = 8) -> tuple:
+    test_set, ids = get_test_set(res)
+    loader = DataLoader(test_set, batch_size=batch_size, shuffle=False)
+    values = {k: [] for k in METRICS}
+    preds = []
     with torch.no_grad():
-        preds_normalized = model(inputs)
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            p = model(x)
+            m = compute_metrics(p, y, x[:, 0:1])
+            for k in METRICS:
+                values[k].append(m[k].cpu())
+            preds.append(p.cpu())
+    values = {k: torch.cat(v).numpy() for k, v in values.items()}
+    return values, torch.cat(preds).numpy().astype(np.float32), ids
 
-    # --- 5. Decode to Physical Units ---
-    preds_phys = out_norm.decode(preds_normalized)
-    targets_phys = out_norm.decode(targets_normalized)
-    
-    # Calculate Absolute Error
-    abs_error = torch.abs(preds_phys - targets_phys)
-    
-    # Calculate overall validation MSE for this batch
-    batch_mse = torch.mean(abs_error ** 2).item()
-    print(f"Batch Physical MSE: {batch_mse:.6e}")
 
-    # --- 6. Visualization ---
-    print("Generating comparison plot...")
-    # Pick the first sample in the batch to visualize
-    sample_idx = 0
-    
-    # Extract channel 0 (the geometry mask) from the input
-    mask = inputs[sample_idx, 0, :, :].cpu().numpy()
-    
-    # Extract the physical target, prediction, and error
-    target_img = targets_phys[sample_idx, 0, :, :].cpu().numpy()
-    pred_img = preds_phys[sample_idx, 0, :, :].cpu().numpy()
-    error_img = abs_error[sample_idx, 0, :, :].cpu().numpy()
+def update_summary(new_rows: list) -> None:
+    os.makedirs(C.RESULTS_DIR, exist_ok=True)
+    rows = []
+    if os.path.exists(SUMMARY_PATH):
+        with open(SUMMARY_PATH, newline="") as fh:
+            rows = list(csv.DictReader(fh))
+    keys = {(r["tag"], str(r["test_res"])) for r in new_rows}
+    rows = [r for r in rows if (r["tag"], str(r["test_res"])) not in keys] + new_rows
+    rows.sort(key=lambda r: (r["tag"], int(r["test_res"])))
+    fields = list(new_rows[0].keys())
+    with open(SUMMARY_PATH, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
 
-    # Set up a 1x4 plot
-    fig, axes = plt.subplots(1, 4, figsize=(20, 4))
-    
-    # Plot 1: Geometry Mask
-    im0 = axes[0].imshow(mask.T, origin='lower', extent=[0, 1, 0, 1], cmap='gray')
-    axes[0].set_title(r"Input Geometry ($\phi$)")
-    fig.colorbar(im0, ax=axes[0], fraction=0.046, pad=0.04)
 
-    # Plot 2: Ground Truth (FEniCSx)
-    # We share the color scale (vmin, vmax) between Ground Truth and Prediction for fair comparison
-    vmin = min(target_img.min(), pred_img.min())
-    vmax = max(target_img.max(), pred_img.max())
-    
-    im1 = axes[1].imshow(target_img.T, origin='lower', extent=[0, 1, 0, 1], cmap='viridis', vmin=vmin, vmax=vmax)
-    axes[1].set_title(r"Ground Truth Voltage ($u$)")
-    fig.colorbar(im1, ax=axes[1], fraction=0.046, pad=0.04)
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--res", type=int, nargs="+", default=C.TEST_GRIDS)
+    args = parser.parse_args()
 
-    # Plot 3: FNO Prediction
-    im2 = axes[2].imshow(pred_img.T, origin='lower', extent=[0, 1, 0, 1], cmap='viridis', vmin=vmin, vmax=vmax)
-    axes[2].set_title(r"FNO Predicted Voltage ($u_\theta$)")
-    fig.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model, cfg, n_params = load_run(args.tag, device)
+    print(f"Evaluating '{args.tag}' (trained at {cfg['res']}, width {cfg['width']}, "
+          f"modes {cfg['modes']}, loss {cfg['loss']}) on {device}")
 
-    # Plot 4: Absolute Error
-    im3 = axes[3].imshow(error_img.T, origin='lower', extent=[0, 1, 0, 1], cmap='magma')
-    axes[3].set_title("Absolute Error")
-    fig.colorbar(im3, ax=axes[3], fraction=0.046, pad=0.04)
+    new_rows = []
+    for res in args.res:
+        try:
+            values, preds, ids = run_test(model, res, device)
+        except ValueError as e:
+            print(f"  {res} x {res}: skipped ({e})")
+            continue
 
-    plt.tight_layout()
-    plot_filename = "fno_evaluation_results.png"
-    plt.savefig(plot_filename, dpi=300)
-    print(f"\n[Success] Evaluation complete! Results saved to '{plot_filename}'")
+        np.savez(os.path.join(C.RUNS_DIR, args.tag, f"test_g{res}.npz"), ids=ids, pred=preds, **values)
+
+        row = {"tag": args.tag, "train_res": cfg["res"], "width": cfg["width"], "modes": cfg["modes"],
+               "loss": cfg["loss"], "n_params": n_params, "test_res": res, "n_test": len(ids)}
+        for k in METRICS:
+            row[f"{k}_mean"] = float(np.mean(values[k]))
+            row[f"{k}_std"] = float(np.std(values[k]))
+        new_rows.append(row)
+        print(f"  {res:>3} x {res:<3}: rel L2 {100 * row['rel_l2_mean']:.3f} +- {100 * row['rel_l2_std']:.3f} %, "
+              f"rel H1 {100 * row['rel_h1_mean']:.3f} +- {100 * row['rel_h1_std']:.3f} %, "
+              f"band L2 {100 * row['rel_l2_band_mean']:.3f} %")
+
+    if new_rows:
+        update_summary(new_rows)
+        print(f"Updated {SUMMARY_PATH}")
+
 
 if __name__ == "__main__":
-    evaluate_model()
+    main()

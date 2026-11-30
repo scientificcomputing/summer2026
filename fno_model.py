@@ -2,16 +2,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+
 class SpectralConv2d(nn.Module):
     def __init__(self, in_channels, out_channels, modes1, modes2):
         super(SpectralConv2d, self).__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.modes1 = modes1 
+        self.modes1 = modes1
         self.modes2 = modes2
 
         self.scale = (1 / (in_channels * out_channels))
-        # Changed torch.rand to torch.randn for standard normal distribution
         self.weights1 = nn.Parameter(self.scale * torch.randn(in_channels, out_channels, self.modes1, self.modes2, dtype=torch.cfloat))
         self.weights2 = nn.Parameter(self.scale * torch.randn(in_channels, out_channels, self.modes1, self.modes2, dtype=torch.cfloat))
 
@@ -21,7 +21,7 @@ class SpectralConv2d(nn.Module):
 
     def forward(self, x):
         batchsize = x.shape[0]
-        
+
         # Compute the 2D Real Fast Fourier Transform
         x_ft = torch.fft.rfft2(x)
 
@@ -38,6 +38,7 @@ class SpectralConv2d(nn.Module):
         x = torch.fft.irfft2(out_ft, s=(x.size(-2), x.size(-1)))
         return x
 
+
 class FourierLayer(nn.Module):
     def __init__(self, channels, modes1, modes2):
         super(FourierLayer, self).__init__()
@@ -53,16 +54,24 @@ class FourierLayer(nn.Module):
         x = F.gelu(x)
         return x
 
+
 class EMI_FNO(nn.Module):
-    def __init__(self, modes1=16, modes2=16, width=20, padding=8):
+    """
+    FNO with 3 input channels (mask, x, y) and 1 output channel (u).
+
+    The padding is a FRACTION of the grid width (pad_frac), not a fixed number
+    of pixels, so the padded region has the same physical size at every
+    resolution. This is what lets one trained model be evaluated on finer grids.
+    """
+    def __init__(self, modes1=16, modes2=16, width=32, pad_frac=1/8, in_channels=3):
         super(EMI_FNO, self).__init__()
         self.modes1 = modes1
         self.modes2 = modes2
         self.width = width
-        self.padding = padding 
+        self.pad_frac = pad_frac
 
-        # 1. Lifting layer: 3 input channels (mask, x, y) -> latent width
-        self.p = nn.Conv2d(3, self.width, 1)
+        # 1. Lifting layer: input channels -> latent width
+        self.p = nn.Conv2d(in_channels, self.width, 1)
 
         # 2. Four sequential Fourier layers
         self.fourier_layers = nn.Sequential(
@@ -79,32 +88,46 @@ class EMI_FNO(nn.Module):
             nn.Conv2d(128, 1, 1)
         )
 
+    def padding_for(self, n: int) -> int:
+        # The grid spacing is h = 1/(n-1), so the padded domain is (n + pad) * h long.
+        # Keep that length equal to its value at 64 x 64, so each Fourier mode
+        # means the same physical frequency at every resolution.
+        target = (64 + round(self.pad_frac * 64)) / 63
+        return max(1, int(round(target * (n - 1))) - n)
+
     def forward(self, x):
+        pad = self.padding_for(x.shape[-1])
+        size1, size2 = x.shape[-2] + pad, x.shape[-1] + pad
+        if 2 * self.modes1 > size1 or self.modes2 > size2 // 2 + 1:
+            raise ValueError(
+                f"{self.modes1} x {self.modes2} modes do not fit a {x.shape[-2]} x {x.shape[-1]} grid "
+                f"(padded to {size1} x {size2})."
+            )
+
         # Lift the input
         x = self.p(x)
 
-        # Pad the domain to mitigate the Gibbs phenomenon at the boundaries
-        x = F.pad(x, [0, self.padding, 0, self.padding])
+        # Pad the domain (the FFT assumes periodicity; u = x is not periodic)
+        x = F.pad(x, [0, pad, 0, pad])
 
         # Apply the Fourier layers
         x = self.fourier_layers(x)
 
         # Remove the padding to restore original dimensions
-        x = x[..., :-self.padding, :-self.padding]
+        x = x[..., :-pad, :-pad]
 
         # Project down to the final voltage output
-        x = self.q(x)
+        return self.q(x)
 
-        return x
+
+def count_parameters(model: nn.Module) -> int:
+    """Number of trainable REAL parameters (a complex weight counts as 2)."""
+    return sum(p.numel() * (2 if p.is_complex() else 1) for p in model.parameters() if p.requires_grad)
+
 
 if __name__ == "__main__":
-    # Quick standalone test to ensure tensor shapes flow through correctly
-    model = EMI_FNO(modes1=16, modes2=16, width=20, padding=8)
-    
-    # Simulating a batch of 32 samples with 3 channels on a 128x128 grid
-    dummy_input = torch.randn(32, 3, 128, 128)
-    dummy_output = model(dummy_input)
-    
-    print("Model successfully processed input!")
-    print(f"Input shape: {dummy_input.shape}")
-    print(f"Output shape: {dummy_output.shape}")
+    model = EMI_FNO(modes1=16, modes2=16, width=32)
+    for n in [32, 64, 128, 256]:
+        out = model(torch.randn(2, 3, n, n))
+        print(f"{n} x {n}: output {tuple(out.shape)}, padding {model.padding_for(n)} px")
+    print(f"Parameters: {count_parameters(model):,}")

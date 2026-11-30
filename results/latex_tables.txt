@@ -1,0 +1,33 @@
+E1 (baseline trained at 64), mean test errors:
+   64 x 64 : rel L2 0.19 $\pm$ 0.07 %, rel H1 3.53 $\pm$ 1.02 %, band L2 0.51 $\pm$ 0.30 %
+  128 x 128: rel L2 0.28 $\pm$ 0.06 %, rel H1 5.27 $\pm$ 1.10 %, band L2 0.54 $\pm$ 0.30 %
+  256 x 256: rel L2 0.37 $\pm$ 0.06 %, rel H1 6.75 $\pm$ 1.15 %, band L2 0.62 $\pm$ 0.30 %
+  Error-weighted mean distance from the membrane:
+     64 x 64 : 0.0908 +- 0.0249  (= 5.72 pixels of the 64-grid)
+    128 x 128: 0.1664 +- 0.0376  (= 10.48 pixels of the 64-grid)
+    256 x 256: 0.1816 +- 0.0367  (= 11.44 pixels of the 64-grid)
+E2c (tested at 256):
+  trained at  32: rel L2 1.62 $\pm$ 0.07 %, rel H1 64.30 $\pm$ 7.78 %
+  trained at  64: rel L2 0.37 $\pm$ 0.06 %, rel H1 6.75 $\pm$ 1.15 %
+  trained at 128: rel L2 0.19 $\pm$ 0.07 %, rel H1 4.23 $\pm$ 1.31 %
+
+Table 1 (baseline, 200 test cells, 64 x 64, 4,203,009 parameters):
+Whole domain    & 0.19 $\pm$ 0.07 & 3.53 $\pm$ 1.02 \\
+Intracellular   & 0.39 $\pm$ 0.26 & 8.55 $\pm$ 3.21 \\
+Membrane band   & 0.51 $\pm$ 0.30 & 9.67 $\pm$ 4.27 \\
+Extracellular   & 0.13 $\pm$ 0.05 & 2.34 $\pm$ 0.53 \\
+
+Table 2 (loss variants, test set at 64):
+Relative $L^2$ (baseline) & 0.19 $\pm$ 0.07 & 0.51 $\pm$ 0.30 & 3.53 $\pm$ 1.02 \\
+Relative $H^1$ & 0.24 $\pm$ 0.10 & 0.44 $\pm$ 0.22 & 1.72 $\pm$ 0.42 \\
+Relative $H^1$, membrane masked & 0.24 $\pm$ 0.13 & 0.57 $\pm$ 0.39 & 1.36 $\pm$ 0.37 \\
+
+Numbers for the text:
+  Dataset: N = 2000 OK, 0 failed, mesh density M = 256, grids [32, 64, 128, 256]
+  Time per sample (one core): 6.19 +- 1.18 s; total 3.44 core-hours
+  Split: 1600 train / 200 val / 200 test
+  Ground truth vs M = 512 (on 256 grid):
+    M = 64: 2.838 % (max 3.753 %)
+    M = 128: 1.784 % (max 2.321 %)
+    M = 256: 0.841 % (max 1.066 %)
+  Baseline: 4,203,009 parameters, best epoch 200, training time 12.4 min on NVIDIA GeForce GTX 1060 3GB

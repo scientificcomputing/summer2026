@@ -1,0 +1,13 @@
+{
+  "mesh": 256,
+  "grid": 64,
+  "n": 20,
+  "geometry_ms_mean": 286.4791576999948,
+  "geometry_ms_std": 50.006283872320935,
+  "solve_ms_mean": 978.9256814499935,
+  "solve_ms_std": 135.73522912583806,
+  "sample_ms_mean": 150.15547635000814,
+  "sample_ms_std": 8.86044972798985,
+  "total_ms_mean": 1415.5603154999967,
+  "total_ms_std": 156.5969852491029
+}

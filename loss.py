@@ -1,53 +1,82 @@
+"""
+Loss functions. All take (pred, target, mask), shape (B, 1, H, W), in physical units.
+
+    rel_l2     ||e|| / ||u||                                        (baseline)
+    h1         relative H1, finite differences ACROSS the membrane  (E3)
+    h1_masked  relative H1, differences across the membrane left out (E3, colleague's suggestion)
+
+Gradients are forward differences divided by the true pixel spacing h = 1/(n-1).
+Array axis -2 is x and axis -1 is y.
+"""
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-class H1Loss(nn.Module):
+
+def fd_differences(u: torch.Tensor, h: float) -> tuple:
+    """Forward-difference gradients (du/dx, du/dy)."""
+    dx = (u[..., 1:, :] - u[..., :-1, :]) / h
+    dy = (u[..., :, 1:] - u[..., :, :-1]) / h
+    return dx, dy
+
+
+def same_side(mask: torch.Tensor) -> tuple:
+    """True for neighbouring pixel pairs on the same side of the membrane."""
+    sx = mask[..., 1:, :] == mask[..., :-1, :]
+    sy = mask[..., :, 1:] == mask[..., :, :-1]
+    return sx, sy
+
+
+def per_sample_sum(t: torch.Tensor) -> torch.Tensor:
+    return t.flatten(1).sum(dim=1)
+
+
+def rel_l2_per_sample(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    return torch.sqrt(per_sample_sum((pred - target) ** 2) / per_sample_sum(target ** 2))
+
+
+def rel_h1_per_sample(pred, target, mask, across_membrane: bool = False) -> torch.Tensor:
     """
-    Computes an approximation of the H1 error norm.
-    It combines the standard L2 distance (Mean Squared Error) with the 
-    L2 distance of the spatial gradients (computed via centered finite differences).
+    Relative H1 norm of the error. With across_membrane=False this is the
+    'broken' H1 norm: gradients are only taken inside each subdomain, because
+    u jumps at the membrane and has no gradient there.
     """
-    def __init__(self):
-        super(H1Loss, self).__init__()
+    h = 1.0 / (target.shape[-1] - 1)
+    e = pred - target
+    edx, edy = fd_differences(e, h)
+    tdx, tdy = fd_differences(target, h)
+    if not across_membrane:
+        sx, sy = same_side(mask)
+        edx, edy, tdx, tdy = edx * sx, edy * sy, tdx * sx, tdy * sy
+    num = per_sample_sum(e ** 2) + per_sample_sum(edx ** 2) + per_sample_sum(edy ** 2)
+    den = per_sample_sum(target ** 2) + per_sample_sum(tdx ** 2) + per_sample_sum(tdy ** 2)
+    return torch.sqrt(num / den)
 
-    def forward(self, pred, target):
-        # 1. Calculate E_0: The standard L2 distance
-        l2_loss = torch.mean((pred - target) ** 2)
 
-        # 2. Calculate E_1: The H1 semi-norm
-        # Pad the spatial dimensions by 1 on all sides to maintain the original tensor shape 
-        # after the finite difference operation.
-        pred_pad = F.pad(pred, (1, 1, 1, 1), mode='replicate')
-        target_pad = F.pad(target, (1, 1, 1, 1), mode='replicate')
-        
-        # Gradients along the X-axis
-        pred_dx = (pred_pad[..., :, 2:] - pred_pad[..., :, :-2]) / 2.0
-        target_dx = (target_pad[..., :, 2:] - target_pad[..., :, :-2]) / 2.0
-        
-        # Gradients along the Y-axis
-        pred_dy = (pred_pad[..., 2:, :] - pred_pad[..., :-2, :]) / 2.0
-        target_dy = (target_pad[..., 2:, :] - target_pad[..., :-2, :]) / 2.0
-        
-        # MSE of the spatial gradients
-        h1_x_loss = torch.mean((pred_dx - target_dx) ** 2)
-        h1_y_loss = torch.mean((pred_dy - target_dy) ** 2)
-        
-        # 3. Combine them for the final loss
-        # Loss = E_0 + E_1_x + E_1_y
-        total_loss = l2_loss + h1_x_loss + h1_y_loss
-        
-        return total_loss
+class RelL2Loss(nn.Module):
+    def forward(self, pred, target, mask=None):
+        return rel_l2_per_sample(pred, target).mean()
+
+
+class RelH1Loss(nn.Module):
+    def __init__(self, across_membrane: bool):
+        super().__init__()
+        self.across_membrane = across_membrane
+
+    def forward(self, pred, target, mask):
+        return rel_h1_per_sample(pred, target, mask, self.across_membrane).mean()
+
+
+def get_loss(name: str) -> nn.Module:
+    losses = {
+        "rel_l2": RelL2Loss(),
+        "h1": RelH1Loss(across_membrane=True),
+        "h1_masked": RelH1Loss(across_membrane=False),
+    }
+    return losses[name]
+
 
 if __name__ == "__main__":
-    # Quick standalone test to ensure the math doesn't crash
-    loss_fn = H1Loss()
-    
-    # Fake batch of 32 predictions and targets on a 128x128 grid
-    dummy_pred = torch.randn(32, 1, 128, 128)
-    dummy_target = torch.randn(32, 1, 128, 128)
-    
-    loss_value = loss_fn(dummy_pred, dummy_target)
-    
-    print("H1 Loss function successfully calculated!")
-    print(f"Computed Loss Value: {loss_value.item():.4f}")
+    pred, target = torch.rand(4, 1, 64, 64), torch.rand(4, 1, 64, 64)
+    mask = (torch.rand(4, 1, 64, 64) > 0.5).float()
+    for name in ["rel_l2", "h1", "h1_masked"]:
+        print(f"{name}: {get_loss(name)(pred, target, mask).item():.4f}")

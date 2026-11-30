@@ -1,0 +1,37 @@
+{
+  "rows": [
+    {
+      "method": "FEniCSx, assembly + solve",
+      "hardware": "CPU, 1 core",
+      "ms": 978.9256814499935,
+      "std": 135.73522912583806
+    },
+    {
+      "method": "FEniCSx, end-to-end",
+      "hardware": "CPU, 1 core",
+      "ms": 1415.5603154999967,
+      "std": 156.5969852491029
+    },
+    {
+      "method": "FNO, batch 1",
+      "hardware": "CPU, 1 thread",
+      "ms": 31.051009999937378,
+      "std": 1.2268022855535046
+    },
+    {
+      "method": "FNO, batch 1",
+      "hardware": "GPU (NVIDIA GeForce GTX 1060 3GB)",
+      "ms": 4.222967000605422,
+      "std": 0.17500046070813075
+    },
+    {
+      "method": "FNO, batch 64",
+      "hardware": "GPU (NVIDIA GeForce GTX 1060 3GB)",
+      "ms": 0.6217979062523682,
+      "std": 0.0010067382207486536
+    }
+  ],
+  "gen_core_hours": 3.4366263379444475,
+  "train_hours": 0.20707622511111115,
+  "break_even": 9270.600145444796
+}

@@ -38,7 +38,7 @@ def get_shape_marker(
             return (x[0] >= x_L - 1e-12) & (x[0] <= x_U + 1e-12) & \
                    (x[1] >= y_L - 1e-12) & (x[1] <= y_U + 1e-12)
         return marker
-    
+
     elif shape_type == "irregular_cell":
         x_c = kwargs.get("x_c", 0.5)
         y_c = kwargs.get("y_c", 0.5)
@@ -55,15 +55,16 @@ def get_shape_marker(
             r_theta = base_r
             for k, (A, phi) in enumerate(zip(amplitudes, phases), start=1):
                 r_theta += A * np.sin(k * theta + phi)
-            
+
             return dist <= r_theta + 1e-12
         return marker
     else:
-        raise ValueError(f"Unknown shape_type: {shape_type}") 
+        raise ValueError(f"Unknown shape_type: {shape_type}")
+
 
 def create_geometry(
-    M: int, marker_function: callable, 
-    interior_marker: int, exterior_marker: int, 
+    M: int, marker_function: callable,
+    interior_marker: int, exterior_marker: int,
     interface_marker: int, boundary_marker: int, comm=MPI.COMM_WORLD
 ) -> tuple:
     """
@@ -104,25 +105,26 @@ def create_geometry(
 
     omega.topology.create_connectivity(omega.topology.dim - 1, omega.topology.dim)
     exterior_facets = dolfinx.mesh.exterior_facet_indices(omega.topology)
-    
+
     facet_map = omega.topology.index_map(omega.topology.dim - 1)
     num_facets_local = facet_map.size_local + facet_map.num_ghosts
     facets = np.arange(num_facets_local, dtype=np.int32)
-    
+
     marker = np.full_like(facets, -1, dtype=np.int32)
-    
+
     marker[gamma_facets] = interface_marker
     marker[exterior_facets] = boundary_marker
     marker_filter = np.flatnonzero(marker != -1).astype(np.int32)
-    
+
     ft = dolfinx.mesh.meshtags(
         omega, omega.topology.dim - 1, marker_filter, marker[marker_filter]
     )
     ft.name = "interface_marker"
 
     # Returns the parent mesh, extracted submeshes, tag markers, and mesh entity mappings
-    return(omega, omega_e, omega_i, ct, ft, 
+    return(omega, omega_e, omega_i, ct, ft,
         interior_to_parent, exterior_to_parent, e_vertex_to_parent)
+
 
 def create_physical_constants(
     omega: dolfinx.mesh.Mesh,
@@ -148,9 +150,10 @@ def create_physical_constants(
     T = dolfinx.fem.Constant(omega, val_T)
     sigma_e = dolfinx.fem.Constant(omega_e, val_sigma_e)
     sigma_i = dolfinx.fem.Constant(omega_i, val_sigma_i)
-    
+
     # Returns the interface coefficient T and the domain conductivity constants
     return T, sigma_e, sigma_i
+
 
 def setup_spaces_and_measures(
     omega: dolfinx.mesh.Mesh,
@@ -167,7 +170,7 @@ def setup_spaces_and_measures(
     Sets up the function spaces (Lagrange), integration measures (dx, dS),
     and Trial/Test functions required for the variational formulation.
     """
-    
+
     # --- 1. Create an integration measure over Omega ---
     dx = Measure("dx", domain=omega, subdomain_data=ct)
     dxI = dx(interior_marker)
@@ -201,6 +204,7 @@ def setup_spaces_and_measures(
     # Returns the building blocks needed to write the math equations (Variational Form)
     return (Ve, Vi, ue, ui, ve, vi, tr_ue, tr_ui, tr_ve, tr_vi, dxE, dxI, dGamma, e_res, i_res)
 
+
 def setup_mms_sources(
     omega: dolfinx.mesh.Mesh,
     omega_e: dolfinx.mesh.Mesh,
@@ -215,7 +219,7 @@ def setup_mms_sources(
     e_res: str
 ) -> tuple:
     """
-    Computes the manufactured exact solutions and their corresponding 
+    Computes the manufactured exact solutions and their corresponding
     source terms (f, f_e, f_i) for the Method of Manufactured Solutions (MMS) test.
     """
 
@@ -233,13 +237,14 @@ def setup_mms_sources(
     f = ui_exact - ue_exact - 1 / T * Im
     f_e = -div(sigma_e * grad(ue_exact))
     f_i = -div(sigma_i * grad(ui_exact))
-    
+
     # Returns the source terms and the exact solutions for error evaluation
     return (f, f_e, f_i, ue_exact, ui_exact)
 
+
 def setup_realistic_sources(
-    omega: dolfinx.mesh.Mesh, 
-    omega_e: dolfinx.mesh.Mesh, 
+    omega: dolfinx.mesh.Mesh,
+    omega_e: dolfinx.mesh.Mesh,
     omega_i: dolfinx.mesh.Mesh
 ) -> tuple:
     """
@@ -252,6 +257,7 @@ def setup_realistic_sources(
 
     # Returns zero source terms representing an unforced passive system
     return (f, f_e, f_i)
+
 
 def create_variational_form_and_bcs(
     omega: dolfinx.mesh.Mesh,
@@ -291,20 +297,20 @@ def create_variational_form_and_bcs(
         ft, omega_e, e_vertex_to_parent, exterior_to_parent
     )
 
-
     # --- 3. Locate the degree of freedom that we want to constrain ---
     omega_e.topology.create_connectivity(omega_e.topology.dim - 1, omega_e.topology.dim)
     bc_dofs = dolfinx.fem.locate_dofs_topological(
         Ve, omega_e.topology.dim - 1, sub_tag.find(boundary_marker)
     )
-    
+
     # --- 4. Interpolate the exact solution into the appropriate function space ---
     u_bc = dolfinx.fem.Function(Ve)
     u_bc.interpolate(lambda x: x[0])
     bc = dolfinx.fem.dirichletbc(u_bc, bc_dofs)
-    
+
     # Returns the equations (a, L) and the boundary condition object (bc)
     return (a, L, bc)
+
 
 def solve_emi_system(
     a: ufl.Form,
@@ -319,14 +325,14 @@ def solve_emi_system(
     ue: ufl.Argument, ui: ufl.Argument,
     ve: ufl.Argument, vi: ufl.Argument,
     dxE: ufl.Measure, dxI: ufl.Measure,
-    interior_to_parent: np.ndarray, 
+    interior_to_parent: np.ndarray,
     exterior_to_parent: np.ndarray
 ) -> tuple:
     """
-    Assembles and solves the linear system using PETSc, 
+    Assembles and solves the linear system using PETSc,
     and returns the computed potential fields for the interior and exterior domains.
     """
-    
+
     # --- 1. Preconditioner matrix P ---
     P = sigma_e * inner(grad(ue), grad(ve)) * dxE
     P += sigma_i * inner(grad(ui), grad(vi)) * dxI
@@ -335,7 +341,7 @@ def solve_emi_system(
     ui_sol = dolfinx.fem.Function(Vi, name="u")
     ue_sol = dolfinx.fem.Function(Ve, name="u")
     entity_maps = [interior_to_parent, exterior_to_parent]
-    
+
     # --- 2. Set petsc options ---
     petsc_options = {
         "ksp_type": "cg",
@@ -357,39 +363,36 @@ def solve_emi_system(
         petsc_options_prefix="primal_single_",
         entity_maps=entity_maps,
     )
-    
+
     # --- 3. Solving the system ---
     problem.solve()
 
     num_iterations = problem.solver.getIterationNumber()
     converged_reason = problem.solver.getConvergedReason()
-    PETSc.Sys.Print(f"Solver converged in: {num_iterations} with reason {converged_reason}")    
-    
+    PETSc.Sys.Print(f"Solver converged in: {num_iterations} with reason {converged_reason}")
+
     # Returns the actual solution functions
     return (ue_sol, ui_sol)
+
 
 def save_results(
     ue_sol: dolfinx.fem.Function,
     ui_sol: dolfinx.fem.Function,
     omega_e: dolfinx.mesh.Mesh,
     omega_i: dolfinx.mesh.Mesh,
-    filename_prefix: str = "sol_emi"
+    filename_prefix: str = "uh"
 ) -> None:
     """
-    Saves the computed intracellular and extracellular potentials 
-    to VTX/XDMF files for visualization in ParaView.
+    Saves the computed intracellular and extracellular potentials
+    to VTX files (<prefix>_i.bp, <prefix>_e.bp) for visualization in ParaView.
     """
-    
-    # ... (Koden for VTXWriter / XDMFFile fra den siste delen din limes inn her) ...
-    
-    # 22: Save the solution to a file that can be visualized in ParaView (requires adios2.Adios)
     if dolfinx.has_adios2:
-        with dolfinx.io.VTXWriter(omega_i.comm, "uh_i.bp", [ui_sol], engine="BP5") as bp:
+        with dolfinx.io.VTXWriter(omega_i.comm, f"{filename_prefix}_i.bp", [ui_sol], engine="BP5") as bp:
             bp.write(0.0)
-        with dolfinx.io.VTXWriter(omega_e.comm, "uh_e.bp", [ue_sol], engine="BP5") as bp:
+        with dolfinx.io.VTXWriter(omega_e.comm, f"{filename_prefix}_e.bp", [ue_sol], engine="BP5") as bp:
             bp.write(0.0)
+        PETSc.Sys.Print(f"Results saved to {filename_prefix}_i.bp and {filename_prefix}_e.bp")
 
-    print(f"Results successfully saved with prefix: {filename_prefix}")
 
 def compute_l2_error(
     ue_sol: dolfinx.fem.Function,
@@ -405,11 +408,11 @@ def compute_l2_error(
     """
     # Formulate the scalar L2 distance squares
     error_ui = dolfinx.fem.form(
-        inner(ui_sol - ui_exact, ui_sol - ui_exact) * dxI, 
+        inner(ui_sol - ui_exact, ui_sol - ui_exact) * dxI,
         entity_maps=entity_maps
     )
     error_ue = dolfinx.fem.form(
-        inner(ue_sol - ue_exact, ue_sol - ue_exact) * dxE, 
+        inner(ue_sol - ue_exact, ue_sol - ue_exact) * dxE,
         entity_maps=entity_maps
     )
 
@@ -420,15 +423,51 @@ def compute_l2_error(
     # Returns the calculated L2 error norms for the extracellular and intracellular potentials
     return L2_ue, L2_ui
 
+
+def compute_h1_error(
+    ue_sol: dolfinx.fem.Function,
+    ui_sol: dolfinx.fem.Function,
+    ue_exact: ufl.Coefficient,
+    ui_exact: ufl.Coefficient,
+    dxE: ufl.Measure,
+    dxI: ufl.Measure,
+    entity_maps: list,
+) -> tuple:
+    """
+    Computes the H1 seminorm of the error, |u_h - u|_H1 = ||grad(u_h - u)||_L2,
+    separately in each subdomain. Expected rate for P1 elements: O(h).
+    """
+    error_ui = dolfinx.fem.form(
+        inner(grad(ui_sol - ui_exact), grad(ui_sol - ui_exact)) * dxI,
+        entity_maps=entity_maps
+    )
+    error_ue = dolfinx.fem.form(
+        inner(grad(ue_sol - ue_exact), grad(ue_sol - ue_exact)) * dxE,
+        entity_maps=entity_maps
+    )
+    H1_ui = np.sqrt(scifem.assemble_scalar(error_ui, entity_maps=entity_maps))
+    H1_ue = np.sqrt(scifem.assemble_scalar(error_ue, entity_maps=entity_maps))
+    return H1_ue, H1_ui
+
+
+def convergence_rates(h_values: list, errors: list) -> np.ndarray:
+    """Observed rate between consecutive meshes: log(e_k+1 / e_k) / log(h_k+1 / h_k)."""
+    h = np.asarray(h_values)
+    e = np.asarray(errors)
+    return np.log(e[1:] / e[:-1]) / np.log(h[1:] / h[:-1])
+
+
 def plot_convergence(
     h_values: list,
-    errors_ue: list, 
-    errors_ui: list, 
+    errors_ue: list,
+    errors_ui: list,
+    h1_errors_ue: list = None,
+    h1_errors_ui: list = None,
     filename="error_convergence.png"
 ) -> None:
     """
-    Plots the L2 errors against the grid length (h) on a log-log scale.
-    Includes an O(h^2) reference line since linear elements show 2nd order convergence in L2.
+    Plots the L2 errors (and H1 seminorm errors, if given) against h on a log-log scale,
+    with O(h^2) and O(h) reference lines.
     """
     # Only execute plotting on the master MPI process
     if MPI.COMM_WORLD.rank != 0:
@@ -437,130 +476,108 @@ def plot_convergence(
     import matplotlib.pyplot as plt
 
     plt.figure(figsize=(8, 6))
-    
-    # Plot calculated errors
-    plt.loglog(h_values, errors_ui, 'o-', linewidth=2, label=r'$L^2$ Error (Intracellular $u_i$)')
-    plt.loglog(h_values, errors_ue, 's-', linewidth=2, label=r'$L^2$ Error (Extracellular $u_e$)')
 
-    # Add an ideal O(h^2) reference slope starting from the first extracellular error point
-    ref_slope = [errors_ue[0] * (h / h_values[0])**2 for h in h_values]
-    plt.loglog(h_values, ref_slope, '--', color='gray', label=r'Expected $O(h^2)$ Convergence')
+    plt.loglog(h_values, errors_ui, 'o-', linewidth=2, label=r'$L^2$ error, $u_i$')
+    plt.loglog(h_values, errors_ue, 's-', linewidth=2, label=r'$L^2$ error, $u_e$')
+    ref2 = [errors_ue[0] * (h / h_values[0])**2 for h in h_values]
+    plt.loglog(h_values, ref2, '--', color='gray', label=r'$O(h^2)$')
 
-    # Formatting the plot
-    plt.xlabel(r'Grid Length ($h = 1/M$)', fontsize=12)
-    plt.ylabel(r'$L^2$ Error Norm', fontsize=12)
-    plt.title('EMI Problem: Error Convergence Analysis', fontsize=14)
+    if h1_errors_ue is not None:
+        plt.loglog(h_values, h1_errors_ui, 'o-', linewidth=2, label=r'$H^1$ error, $u_i$')
+        plt.loglog(h_values, h1_errors_ue, 's-', linewidth=2, label=r'$H^1$ error, $u_e$')
+        ref1 = [h1_errors_ue[0] * (h / h_values[0]) for h in h_values]
+        plt.loglog(h_values, ref1, ':', color='gray', label=r'$O(h)$')
+
+    plt.xlabel(r'Mesh size $h = 1/M$', fontsize=12)
+    plt.ylabel('Error', fontsize=12)
     plt.grid(True, which="both", linestyle="--", alpha=0.7)
     plt.legend(fontsize=11)
-    
-    # Save image directly to your shared folder
+
     plt.savefig(filename, dpi=300, bbox_inches='tight')
-    print(f"\n[Success] Convergence plot saved to workspace as: {filename}")
+    print(f"\n[Success] Convergence plot saved as: {filename}")
 
 
 if __name__ == "__main__":
-    # --- CONTROL PANEL ---
+    import config as C
+
+    # --- CONTROL PANEL (MMS verification, Fig. 1) ---
     M_values = [16, 32, 64, 128, 256]
-    h_values = []
-    errors_ui = []
-    errors_ue = []
+    x_L, x_U, y_L, y_U = 0.25, 0.75, 0.25, 0.75
 
-    x_L = 0.25
-    x_U = 0.75
-    y_L = 0.25
-    y_U = 0.75
+    interior_marker = C.INT_MARKER
+    exterior_marker = C.EXT_MARKER
+    interface_marker = C.INTER_MARKER
+    boundary_marker = C.BND_MARKER
 
-    # Domain markers (ID tags)
-    interior_marker = 2
-    exterior_marker = 3
-    interface_marker = 4
-    boundary_marker = 5
+    # Same physical values as the dataset, so the verified setting is the one used for the data
+    val_sigma_i = C.SIGMA_I
+    val_sigma_e = C.SIGMA_E
+    val_gm = C.G_M
+    fem_element = C.FEM_ELEMENT
 
-    # Values, not FEniCS Constants yet!
-    # val_Cm and val_dt are commented out to make it clear they are not used
-    # To use cm and dt, they need to be explicitly called in create_physical_constants
-    val_sigma_i = 1.0
-    val_sigma_e = 2.0
-    val_gm = 0.1
-    #val_Cm = 1.0
-    #val_dt = 1.0e-2
-
-    # Finite Element parameters
-    fem_element = ("Lagrange", 1)
-
-    time_collected = []
+    h_values, errors_ui, errors_ue, h1_errors_ui, h1_errors_ue = [], [], [], [], []
 
     for M in M_values:
         PETSc.Sys.Print(f"\n==========================================")
         PETSc.Sys.Print(f"Running EMI system for M = {M} (h = {1.0/M:.4f})")
         PETSc.Sys.Print(f"==========================================")
 
-        # --- PIPELINE ---
-        
-        # 1a. Generate the shape marker ("rectangle" or "irregular_cell") 
         my_marker = get_shape_marker(
-            shape_type = "rectangle",
-            x_L = 0.25, x_U = 0.75, y_L = 0.25, y_U = 0.75
-            #x_c = 0.5, y_c = 0.5, base_r = 0.25,
-            #amplitudes = [0.05, 0.03, 0.02, 0.01],
-            #phases = [0.0, 1.2, 2.5, 0.8]
+            shape_type="rectangle", x_L=x_L, x_U=x_U, y_L=y_L, y_U=y_U
         )
 
         start_time = time.perf_counter()
 
-        # 1b. Build geometry
         (omega, omega_e, omega_i, ct, ft, interior_to_parent, exterior_to_parent, e_vertex_to_parent
         ) = create_geometry(M, my_marker, interior_marker, exterior_marker, interface_marker, boundary_marker)
 
-        # Compute T and define sigma_e and sigma_i as dolfinx.fem.Constants
         (T, sigma_e, sigma_i) = create_physical_constants(omega, omega_e, omega_i, val_sigma_e, val_sigma_i, val_gm)
 
-        # 2. Set up function spaces and measures
         (Ve, Vi, ue, ui, ve, vi, tr_ue, tr_ui, tr_ve, tr_vi, dxE, dxI, dGamma, e_res, i_res
         ) = setup_spaces_and_measures(omega, omega_e, omega_i, ct, ft, interior_marker, exterior_marker, interface_marker, fem_element)
-    
-        # 3a. Find the source terms, given an exact solution
+
         (f, f_e, f_i, ue_exact, ui_exact
         ) = setup_mms_sources(omega, omega_e, omega_i, x_L, x_U, y_L, y_U, sigma_e, sigma_i, T, e_res)
 
-        # 3b. Define source terms. Alternative to setup_mms_sources
-        """
-        (f, f_e, f_i) = setup_realistic_sources(omega, omega_e, omega_i)
-        """
-
-        # 4. Create variational form and boundary conditions
         (a, L, bc
         ) = create_variational_form_and_bcs(omega, omega_e, omega_i, ft, Ve, ue, ui, ve, vi, tr_ue, tr_ui, tr_ve, tr_vi,
         dxE, dxI, dGamma, f, f_e, f_i, e_vertex_to_parent, exterior_to_parent, boundary_marker, sigma_e, sigma_i, T)
-        
-        # 5. Solving the system
+
         (ue_sol, ui_sol
-        ) = solve_emi_system(a, L, bc, Ve, Vi, omega_e, omega_i, sigma_e, sigma_i, ue, ui, ve, vi, dxE, dxI, 
-        interior_to_parent, exterior_to_parent) 
+        ) = solve_emi_system(a, L, bc, Ve, Vi, omega_e, omega_i, sigma_e, sigma_i, ue, ui, ve, vi, dxE, dxI,
+        interior_to_parent, exterior_to_parent)
 
         elapsed_time = time.perf_counter() - start_time
-        time_collected.append(elapsed_time)
 
-        # 6. Saving results (Only runs on the finest M to avoid unnecessary file writes)
         if M == M_values[-1]:
-            save_results(ue_sol, ui_sol, omega_e, omega_i)
+            save_results(ue_sol, ui_sol, omega_e, omega_i, "uh")
 
-        
-        # 7. Computing L2 error using the new function
         entity_maps = [interior_to_parent, exterior_to_parent]
         L2_ue, L2_ui = compute_l2_error(ue_sol, ui_sol, ue_exact, ui_exact, dxE, dxI, entity_maps)
-        PETSc.Sys.Print(f"L2(ui): {L2_ui:.2e}\nL2(ue): {L2_ue:.2e}")
+        try:
+            H1_ue, H1_ui = compute_h1_error(ue_sol, ui_sol, ue_exact, ui_exact, dxE, dxI, entity_maps)
+        except Exception as e:
+            # Fig. 1 then shows L2 only
+            PETSc.Sys.Print(f"Warning: H1 error could not be computed ({e}); continuing with L2 only")
+            H1_ue, H1_ui = np.nan, np.nan
+        PETSc.Sys.Print(f"L2(ui): {L2_ui:.2e}   L2(ue): {L2_ue:.2e}")
+        PETSc.Sys.Print(f"H1(ui): {H1_ui:.2e}   H1(ue): {H1_ue:.2e}")
+        PETSc.Sys.Print(f"Time for one geometry (M = {M}): {elapsed_time * 1000:.2f} ms")
 
-        # Keep track of error data for plotting
         h_values.append(1.0 / M)
         errors_ui.append(L2_ui)
         errors_ue.append(L2_ue)
-    
-        PETSc.Sys.Print(f"Time for one geometry (M = {M}): {elapsed_time * 1000:.2f} ms")
-        
+        h1_errors_ui.append(H1_ui)
+        h1_errors_ue.append(H1_ue)
 
-    
-    # 8. Plot and save the result
-    plot_convergence(h_values, errors_ue, errors_ui)
-    
-    
+    # Observed convergence rates (for the Results text)
+    PETSc.Sys.Print("\nObserved convergence rates (between consecutive meshes):")
+    PETSc.Sys.Print(f"  L2  u_i: {np.round(convergence_rates(h_values, errors_ui), 2)}")
+    PETSc.Sys.Print(f"  L2  u_e: {np.round(convergence_rates(h_values, errors_ue), 2)}")
+    has_h1 = not np.any(np.isnan(h1_errors_ue))
+    if has_h1:
+        PETSc.Sys.Print(f"  H1  u_i: {np.round(convergence_rates(h_values, h1_errors_ui), 2)}")
+        PETSc.Sys.Print(f"  H1  u_e: {np.round(convergence_rates(h_values, h1_errors_ue), 2)}")
+        plot_convergence(h_values, errors_ue, errors_ui, h1_errors_ue, h1_errors_ui)
+    else:
+        plot_convergence(h_values, errors_ue, errors_ui)

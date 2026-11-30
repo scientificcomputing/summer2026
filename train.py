@@ -1,121 +1,122 @@
-import torch
-import torch.optim as optim
-from torch.optim.lr_scheduler import ReduceLROnPlateau
-import time
+"""
+Trains one FNO run defined in config.RUNS.
+
+    python train.py --tag baseline
+    python train.py --tag w64
+    python train.py --tag baseline --epochs 5      (quick test)
+
+Writes, in runs/<tag>/:
+    model.pth     best checkpoint (lowest validation error) + its settings
+    history.csv   train loss and validation rel. L2 per epoch
+    summary.json  settings, number of parameters, best epoch, training time
+"""
+import argparse
+import csv
+import json
 import os
+import time
 
-# Import custom modules
-from dataset import get_dataloaders
-from fno_model import EMI_FNO
-from loss import H1Loss
+import numpy as np
+import torch
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 
-def train_model():
-    # --- 1. Configuration & Hyperparameters ---
-    EPOCHS = 200
-    BATCH_SIZE = 8
-    LEARNING_RATE = 0.0005
-    DATA_PATH = "digicells_fno_dataset.npz"
-    MODEL_SAVE_PATH = "best_emi_fno_model.pth"
+import config as C
+from dataset import get_loaders
+from fno_model import EMI_FNO, count_parameters
+from loss import get_loss, rel_l2_per_sample
 
-    # Set device (CUDA if available, otherwise CPU)
+
+def mean_rel_l2(model, loader, device) -> float:
+    model.eval()
+    total, n = 0.0, 0
+    with torch.no_grad():
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            total += rel_l2_per_sample(model(x), y).sum().item()
+            n += len(y)
+    return total / n
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tag", required=True, choices=list(C.RUNS))
+    parser.add_argument("--epochs", type=int, default=C.EPOCHS)
+    args = parser.parse_args()
+
+    cfg = dict(C.RUNS[args.tag])
+    cfg.update(epochs=args.epochs, batch_size=C.BATCH_SIZE, lr=C.LR,
+               weight_decay=C.WEIGHT_DECAY, pad_frac=C.PAD_FRAC, seed=C.SEED)
+
+    torch.manual_seed(C.SEED)
+    np.random.seed(C.SEED)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Starting training on device: {device}")
+    device_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+    print(f"Run '{args.tag}': {cfg}")
+    print(f"Device: {device_name}")
 
-    # --- 2. Load Data ---
-    print("Initializing DataLoaders...")
-    train_loader, val_loader, in_norm, out_norm = get_dataloaders(
-        file_path=DATA_PATH, 
-        batch_size=BATCH_SIZE, 
-        train_split=0.8
-    )
+    run_dir = os.path.join(C.RUNS_DIR, args.tag)
+    os.makedirs(run_dir, exist_ok=True)
+    model_path = os.path.join(run_dir, "model.pth")
 
-    # Move the normalizers to the GPU to prevent crashes during validation
-    in_norm = in_norm.to(device)
-    out_norm = out_norm.to(device)
+    train_loader, val_loader, _ = get_loaders(cfg["res"], C.BATCH_SIZE)
 
-    # --- 3. Initialize Model, Loss, Optimizer, and Scheduler ---
-    print("Initializing model and optimizer...")
-    model = EMI_FNO(modes1=16, modes2=16, width=20, padding=8).to(device)
-    
-    criterion = H1Loss().to(device)
-    
-    # Using Adam optimizer as recommended by the phi-FEM-FNO methodology
-    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
-    
-    # Scheduler: Reduces learning rate if validation loss plateaus
-    scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=10)
+    model = EMI_FNO(cfg["modes"], cfg["modes"], cfg["width"], cfg["pad_frac"]).to(device)
+    n_params = count_parameters(model)
+    print(f"Trainable parameters: {n_params:,}")
 
-    # --- 4. Training Loop ---
-    best_val_loss = float('inf')
-    
-    print("\nStarting Training Loop...")
-    for epoch in range(1, EPOCHS + 1):
-        epoch_start_time = time.time()
-        
-        # -- Training Phase --
+    criterion = get_loss(cfg["loss"])
+    optimizer = AdamW(model.parameters(), lr=C.LR, weight_decay=C.WEIGHT_DECAY)
+    scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=10)
+
+    best_val, best_epoch = float("inf"), 0
+    history = []
+    t_start = time.perf_counter()
+
+    for epoch in range(1, args.epochs + 1):
+        t0 = time.perf_counter()
         model.train()
-        train_loss = 0.0
-        
-        for inputs, targets in train_loader:
-            inputs, targets = inputs.to(device), targets.to(device)
-            
+        train_loss, n = 0.0, 0
+        for x, y in train_loader:
+            x, y = x.to(device), y.to(device)
             optimizer.zero_grad()
-            
-            # Forward pass
-            predictions = model(inputs)
-            
-            # Compute loss
-            # Note: For strict phi-FEM-FNO implementation, you can later modify 
-            # H1Loss to accept inputs[:, 0:1, :, :] (the mask) to zero out loss 
-            # outside the domain of interest.
-            loss = criterion(predictions, targets)
-            
-            # Backward pass and optimize
+            loss = criterion(model(x), y, x[:, 0:1])
             loss.backward()
             optimizer.step()
-            
-            train_loss += loss.item() * inputs.size(0)
-            
-        train_loss /= len(train_loader.dataset)
-        
-        # -- Validation Phase --
-        model.eval()
-        val_loss = 0.0
-        
-        with torch.no_grad():
-            for inputs, targets in val_loader:
-                inputs, targets = inputs.to(device), targets.to(device)
-                
-                predictions = model(inputs)
+            train_loss += loss.item() * len(y)
+            n += len(y)
+        train_loss /= n
 
-                # Decode back to physical units
-                pred_physical = out_norm.decode(predictions)
-                target_physical = out_norm.decode(targets)
+        # Model selection always uses the same metric (val rel. L2), whatever the loss
+        val = mean_rel_l2(model, val_loader, device)
+        scheduler.step(val)
+        lr = optimizer.param_groups[0]["lr"]
+        dt = time.perf_counter() - t0
+        history.append({"epoch": epoch, "train_loss": train_loss, "val_rel_l2": val, "lr": lr, "time_s": dt})
 
-                # Calculate the physical Mean Squared Error
-                physical_mse = torch.mean((pred_physical - target_physical) ** 2)
-                
-                val_loss += physical_mse.item() * inputs.size(0)
-                
-        val_loss /= len(val_loader.dataset)
-        
-        # Step the scheduler based on validation loss
-        scheduler.step(val_loss)
-        
-        # Calculate epoch duration
-        epoch_duration = time.time() - epoch_start_time
-        
-        print(f"Epoch {epoch:03d}/{EPOCHS} | Train Loss: {train_loss:.6f} | Val Loss: {val_loss:.6f} | Time: {epoch_duration:.2f}s")
-        
-        # -- Save Best Model --
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            torch.save(model.state_dict(), MODEL_SAVE_PATH)
-            print(f"  -> Saved new best model with Val Loss: {best_val_loss:.6f}")
+        flag = ""
+        if val < best_val:
+            best_val, best_epoch = val, epoch
+            torch.save({"state_dict": model.state_dict(), "config": cfg, "n_params": n_params}, model_path)
+            flag = "  <- best"
+        print(f"Epoch {epoch:03d}/{args.epochs} | train loss {train_loss:.4e} | "
+              f"val rel L2 {100 * val:.3f} % | lr {lr:.1e} | {dt:.1f} s{flag}")
 
-    print("\nTraining Complete!")
-    print(f"Best Validation Loss: {best_val_loss:.6f}")
-    print(f"Model saved to {MODEL_SAVE_PATH}")
+    train_time = time.perf_counter() - t_start
+
+    with open(os.path.join(run_dir, "history.csv"), "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(history[0]))
+        writer.writeheader()
+        writer.writerows(history)
+
+    summary = {"tag": args.tag, "config": cfg, "n_params": n_params, "best_epoch": best_epoch,
+               "best_val_rel_l2": best_val, "train_time_s": train_time, "device": device_name}
+    with open(os.path.join(run_dir, "summary.json"), "w") as fh:
+        json.dump(summary, fh, indent=2)
+
+    print(f"\nDone. Best val rel. L2 {100 * best_val:.3f} % at epoch {best_epoch}. "
+          f"Training time {train_time / 60:.1f} min. Saved to {run_dir}")
+
 
 if __name__ == "__main__":
-    train_model()
+    main()
